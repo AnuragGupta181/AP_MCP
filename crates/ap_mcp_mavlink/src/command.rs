@@ -14,6 +14,8 @@ use crate::target::Target;
 const CUSTOM_MODE_ENABLED: f32 = 1.0;
 const ARM: f32 = 1.0;
 const DISARM: f32 = 0.0;
+/// `MAV_CMD_COMPONENT_ARM_DISARM` parameter 2 value that skips the vehicle's checks.
+const FORCE: f32 = 21196.0;
 /// `MAV_CMD_DO_CHANGE_SPEED` speed type for ground speed.
 const SPEED_TYPE_GROUND: f32 = 1.0;
 /// `MAV_CMD_DO_CHANGE_SPEED` throttle value meaning "leave as it is".
@@ -135,16 +137,23 @@ impl Target {
             .timeout(&format!("the vehicle to acknowledge {what}")))
     }
 
-    pub(crate) async fn set_armed(&self, armed: bool) -> Result<(), BackendError> {
+    /// Arms or disarms. Unless `force` is set the vehicle's own checks decide.
+    pub(crate) async fn set_armed(&self, armed: bool, force: bool) -> Result<(), BackendError> {
         let (what, value) = if armed {
             ("arming", ARM)
         } else {
             ("disarming", DISARM)
         };
-        // Parameter 2 is left at zero: this never forces past the vehicle's checks.
-        let params = [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let forced = if force { FORCE } else { 0.0 };
+        let params = [value, forced, 0.0, 0.0, 0.0, 0.0, 0.0];
         let command = ap::MavCmd::MAV_CMD_COMPONENT_ARM_DISARM;
         self.command(what, command, params, Repeat::Harmless).await
+    }
+
+    pub(crate) async fn start_mission(&self) -> Result<(), BackendError> {
+        let command = ap::MavCmd::MAV_CMD_MISSION_START;
+        self.command("starting the mission", command, [0.0; 7], Repeat::Harmless)
+            .await
     }
 
     pub(crate) async fn set_mode(&self, mode: &str) -> Result<(), BackendError> {

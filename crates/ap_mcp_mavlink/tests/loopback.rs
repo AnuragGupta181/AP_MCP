@@ -25,9 +25,11 @@ fn free_udp_port() -> u16 {
     socket.local_addr().unwrap().port()
 }
 
+/// Quick options that, like the tests below, keep changes to simulators.
 fn options(port: u16) -> MavlinkOptions {
     MavlinkOptions {
         stream_check_delay: Duration::from_millis(200),
+        simulators_only: true,
         ..MavlinkOptions::new(format!("udpin:127.0.0.1:{port}"))
     }
 }
@@ -54,6 +56,14 @@ const SIMULATOR: FakeConfig = FakeConfig {
     simulator: true,
     ack: Some(ap::MavResult::MAV_RESULT_ACCEPTED),
 };
+
+/// Commands the server sends by itself, which are not commands to the vehicle to act.
+fn is_housekeeping(command: ap::MavCmd) -> bool {
+    matches!(
+        command,
+        ap::MavCmd::MAV_CMD_SET_MESSAGE_INTERVAL | ap::MavCmd::MAV_CMD_REQUEST_MESSAGE
+    )
+}
 
 /// A vehicle that sends heartbeats as system 1 component 1, answers reads of
 /// `WPNAV_SPEED` and records everything it is sent. Dropping it stops it.
@@ -105,7 +115,17 @@ impl FakeVehicle {
                     name == Ok("WPNAV_SPEED") || (config.simulator && name == Ok("SIM_SPEEDUP"))
                 };
                 if let ap::MavMessage::COMMAND_LONG(command) = &msg
-                    && command.command != ap::MavCmd::MAV_CMD_SET_MESSAGE_INTERVAL
+                    && command.command == ap::MavCmd::MAV_CMD_REQUEST_MESSAGE
+                {
+                    let version = ap::MavMessage::AUTOPILOT_VERSION(ap::AUTOPILOT_VERSION_DATA {
+                        // 4.7.1, official release.
+                        flight_sw_version: 0x0407_01FF,
+                        ..Default::default()
+                    });
+                    let _ = conn.send(&VEHICLE, &version).await;
+                }
+                if let ap::MavMessage::COMMAND_LONG(command) = &msg
+                    && !is_housekeeping(command.command)
                     && let Some(result) = config.ack
                 {
                     if result != ap::MavResult::MAV_RESULT_ACCEPTED {
@@ -120,6 +140,19 @@ impl FakeVehicle {
                         result,
                     });
                     let _ = conn.send(&VEHICLE, &ack).await;
+                }
+                if let ap::MavMessage::PARAM_REQUEST_LIST(_) = &msg {
+                    // Two of three parameters: the third is lost and never resent.
+                    for index in 0..2 {
+                        let value = ap::MavMessage::PARAM_VALUE(ap::PARAM_VALUE_DATA {
+                            param_value: 1.0,
+                            param_count: 3,
+                            param_index: index,
+                            param_id: format!("LISTED_{index}").as_str().into(),
+                            ..Default::default()
+                        });
+                        let _ = conn.send(&VEHICLE, &value).await;
+                    }
                 }
                 if let ap::MavMessage::PARAM_REQUEST_READ(request) = &msg
                     && known(request.param_id.to_str())
@@ -164,11 +197,7 @@ impl FakeVehicle {
         self.received()
             .into_iter()
             .filter_map(|(_, msg)| match msg {
-                ap::MavMessage::COMMAND_LONG(c)
-                    if c.command != ap::MavCmd::MAV_CMD_SET_MESSAGE_INTERVAL =>
-                {
-                    Some(c)
-                }
+                ap::MavMessage::COMMAND_LONG(c) if !is_housekeeping(c.command) => Some(c),
                 _ => None,
             })
             .collect()
@@ -211,6 +240,62 @@ async fn connected(
     let vehicle = FakeVehicle::start(port, config).await;
     adopted(&backend).await;
     (backend, vehicle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_firmware_version_is_asked_for_when_a_vehicle_appears() {
+    let port = free_udp_port();
+    let (backend, _vehicle) = connected(options(port), port, PLAIN).await;
+    let mut firmware = None;
+    for _ in 0..40 {
+        firmware = backend.state(None).await.unwrap().firmware;
+        if firmware.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(firmware.unwrap().to_string(), "4.7.1 stable");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_arm_and_a_mission_start_are_sent_as_their_own_commands() {
+    let port = free_udp_port();
+    let (backend, vehicle) = connected(options(port), port, SIMULATOR).await;
+    backend.set_armed(None, true).await.unwrap();
+    backend.force_armed(None, false).await.unwrap();
+    backend.start_mission(None).await.unwrap();
+    let sent: Vec<(ap::MavCmd, f32, f32)> = vehicle
+        .commands()
+        .iter()
+        .map(|c| (c.command, c.param1, c.param2))
+        .collect();
+    let arm = ap::MavCmd::MAV_CMD_COMPONENT_ARM_DISARM;
+    assert_eq!(
+        sent,
+        vec![
+            (arm, 1.0, 0.0),
+            (arm, 0.0, 21196.0),
+            (ap::MavCmd::MAV_CMD_MISSION_START, 0.0, 0.0),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parameter_list_with_a_lost_entry_gives_up_even_on_a_busy_link() {
+    let port = free_udp_port();
+    // The vehicle's heartbeats keep arriving, so the link is never silent.
+    let (backend, _vehicle) = connected(options(port), port, PLAIN).await;
+    let listing = tokio::time::timeout(Duration::from_secs(20), backend.list_parameters(None));
+    let error = listing
+        .await
+        .expect("the download never gave up")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("1 of 3 parameters never arrived"),
+        "{error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -420,7 +505,7 @@ fn quick(port: u16) -> MavlinkOptions {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn real_hardware_is_never_sent_a_command_unless_real_vehicles_are_allowed() {
+async fn real_hardware_is_never_sent_a_command_when_kept_to_simulators() {
     let port = free_udp_port();
     let (backend, vehicle) = connected(quick(port), port, PLAIN).await;
 
@@ -447,11 +532,12 @@ async fn real_hardware_is_never_sent_a_command_unless_real_vehicles_are_allowed(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn real_hardware_is_commanded_once_real_vehicles_are_allowed() {
+async fn real_hardware_is_commanded_by_default() {
     let port = free_udp_port();
     let allowing = MavlinkOptions {
-        simulators_only: false,
-        ..quick(port)
+        stream_check_delay: Duration::from_millis(200),
+        request_timeout: Duration::from_millis(150),
+        ..MavlinkOptions::new(format!("udpin:127.0.0.1:{port}"))
     };
     let config = FakeConfig {
         ack: Some(ap::MavResult::MAV_RESULT_ACCEPTED),

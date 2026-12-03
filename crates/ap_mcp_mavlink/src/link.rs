@@ -19,6 +19,10 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(1);
 const MESSAGE_CHANNEL_CAPACITY: usize = 1024;
 const MICROS_PER_SECOND: f32 = 1_000_000.0;
+const AUTOPILOT_VERSION_MESSAGE_ID: f32 = ap::AUTOPILOT_VERSION_DATA::ID as f32;
+/// How long to wait for the firmware version before asking again.
+const VERSION_REQUEST_PERIOD: Duration = Duration::from_secs(2);
+const VERSION_REQUEST_ATTEMPTS: u32 = 5;
 
 /// Messages the state cache decodes, and so the ones worth asking the vehicle to stream.
 const TELEMETRY_MESSAGE_IDS: &[u32] = &[
@@ -192,6 +196,20 @@ impl Link {
         }
     }
 
+    /// Asks a vehicle for its firmware version, which arrives as an `AUTOPILOT_VERSION`.
+    async fn request_firmware_version(&self, system: u8, component: u8) {
+        let command = MavMessage::COMMAND_LONG(ap::COMMAND_LONG_DATA {
+            target_system: system,
+            target_component: component,
+            command: ap::MavCmd::MAV_CMD_REQUEST_MESSAGE,
+            param1: AUTOPILOT_VERSION_MESSAGE_ID,
+            ..Default::default()
+        });
+        if let Err(e) = self.send(&command).await {
+            tracing::warn!("could not ask system {system} for its firmware version: {e}");
+        }
+    }
+
     /// Asks a vehicle to stream the given messages at the configured rate.
     async fn request_telemetry(&self, system: u8, component: u8, message_ids: &[u32]) {
         let interval_us = MICROS_PER_SECOND / self.options.telemetry_hz;
@@ -274,6 +292,31 @@ fn is_link_failure(error: &MessageReadError) -> bool {
     matches!(error, MessageReadError::Io(_))
 }
 
+/// Decides when to ask one vehicle for its firmware version: when it appears,
+/// then a few more times in case the request or the answer was lost.
+#[derive(Default)]
+struct VersionCheck {
+    asked: u32,
+    last: Option<Instant>,
+}
+
+impl VersionCheck {
+    fn should_ask(&mut self, appeared: bool, now: Instant) -> bool {
+        if appeared {
+            *self = Self::default();
+        }
+        let waited = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= VERSION_REQUEST_PERIOD);
+        if self.asked >= VERSION_REQUEST_ATTEMPTS || !waited {
+            return false;
+        }
+        self.asked += 1;
+        self.last = Some(now);
+        true
+    }
+}
+
 /// Decides which telemetry to ask one vehicle for. It listens first and asks only
 /// for what is missing, so a ground station's stream rates are left alone.
 struct StreamCheck {
@@ -322,6 +365,7 @@ impl StreamCheck {
 
 async fn read_until_error(link: &Link, connection: &Connection) -> MessageReadError {
     let mut streams: HashMap<u8, StreamCheck> = HashMap::new();
+    let mut versions: HashMap<u8, VersionCheck> = HashMap::new();
     loop {
         let (header, msg) = match connection.recv().await {
             Ok(received) => received,
@@ -332,14 +376,15 @@ async fn read_until_error(link: &Link, connection: &Connection) -> MessageReadEr
             }
         };
         let now = Instant::now();
-        let (appeared, target) = {
+        let (appeared, target, knows_firmware) = {
             let mut fleet = link.fleet.write().await;
             let appeared = fleet.apply(&header, &msg, now);
-            let target = u8::try_from(header.system_id)
+            let vehicle = u8::try_from(header.system_id)
                 .ok()
-                .and_then(|id| fleet.vehicle(id))
-                .and_then(|vehicle| vehicle.target());
-            (appeared, target)
+                .and_then(|id| fleet.vehicle(id));
+            let target = vehicle.and_then(|vehicle| vehicle.target());
+            let knows_firmware = vehicle.is_some_and(|vehicle| vehicle.knows_firmware());
+            (appeared, target, knows_firmware)
         };
         if appeared {
             tracing::info!(
@@ -355,14 +400,25 @@ async fn read_until_error(link: &Link, connection: &Connection) -> MessageReadEr
         }
         if let Some((system, component)) = target
             && is_from(&header, system, component)
-            && link.options.telemetry_hz > 0.0
         {
-            let delay = link.options.stream_check_delay;
-            let check = streams.entry(system).or_insert_with(StreamCheck::new);
-            let missing = check.observe(msg.message_id(), appeared, now, delay);
-            if !missing.is_empty() {
-                tracing::info!("requesting telemetry messages {missing:?} from system {system}");
-                link.request_telemetry(system, component, &missing).await;
+            if !knows_firmware
+                && versions
+                    .entry(system)
+                    .or_default()
+                    .should_ask(appeared, now)
+            {
+                link.request_firmware_version(system, component).await;
+            }
+            if link.options.telemetry_hz > 0.0 {
+                let delay = link.options.stream_check_delay;
+                let check = streams.entry(system).or_insert_with(StreamCheck::new);
+                let missing = check.observe(msg.message_id(), appeared, now, delay);
+                if !missing.is_empty() {
+                    tracing::info!(
+                        "requesting telemetry messages {missing:?} from system {system}"
+                    );
+                    link.request_telemetry(system, component, &missing).await;
+                }
             }
         }
         // An error here only means nobody is waiting for a reply right now.
@@ -410,6 +466,23 @@ mod tests {
         assert!(is_link_failure(&MessageReadError::Io(
             std::io::Error::other("closed")
         )));
+    }
+
+    #[test]
+    fn the_firmware_version_is_asked_for_a_few_times_then_left() {
+        let t = Instant::now();
+        let mut check = VersionCheck::default();
+        assert!(check.should_ask(true, t));
+        assert!(!check.should_ask(false, t + VERSION_REQUEST_PERIOD / 2));
+        let mut asked = 1;
+        for step in 1..20 {
+            if check.should_ask(false, t + VERSION_REQUEST_PERIOD * step) {
+                asked += 1;
+            }
+        }
+        assert_eq!(asked, VERSION_REQUEST_ATTEMPTS);
+        // A vehicle that comes back is asked afresh.
+        assert!(check.should_ask(true, t + VERSION_REQUEST_PERIOD * 30));
     }
 
     #[test]

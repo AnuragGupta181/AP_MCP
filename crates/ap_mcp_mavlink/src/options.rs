@@ -108,7 +108,7 @@ pub struct MavlinkOptions {
     /// How many times a request is sent before giving up.
     pub request_attempts: u32,
     /// Whether anything that changes a vehicle is refused unless the vehicle
-    /// is a simulator. True unless real vehicles have been allowed.
+    /// is a simulator. False unless the server was asked for it.
     pub simulators_only: bool,
     /// How long a vehicle's answer to "are you a simulator?" is trusted
     /// before it is asked again.
@@ -132,7 +132,7 @@ impl MavlinkOptions {
             stream_check_delay: DEFAULT_STREAM_CHECK_DELAY,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             request_attempts: DEFAULT_REQUEST_ATTEMPTS,
-            simulators_only: true,
+            simulators_only: false,
             simulator_check_lifetime: DEFAULT_SIMULATOR_CHECK_LIFETIME,
         }
     }

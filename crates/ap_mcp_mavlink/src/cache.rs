@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use ap_mcp_core::{
-    Attitude, BackendError, Battery, GlobalPosition, Gps, Health, LocalPosition, StatusMessage,
-    VehicleKind, VehicleState, VehicleSummary,
+    Attitude, BackendError, Battery, FirmwareVersion, GlobalPosition, Gps, Health, LocalPosition,
+    ReleaseType, StatusMessage, VehicleKind, VehicleState, VehicleSummary,
 };
 use mavlink::MavHeader;
 
@@ -27,6 +27,11 @@ const DEG_PER_TURN: f32 = 360.0;
 /// What every `MAV_SYS_STATUS_SENSOR` flag name starts with.
 const SENSOR_FLAG_PREFIX: &str = "MAV_SYS_STATUS_";
 const SENSOR_WORD: &str = "SENSOR_";
+/// `FIRMWARE_VERSION_TYPE` values: each kind of build starts at its number.
+const RELEASE_ALPHA: u8 = 64;
+const RELEASE_BETA: u8 = 128;
+const RELEASE_RC: u8 = 192;
+const RELEASE_STABLE: u8 = 255;
 /// `SYS_STATUS.voltage_battery` value meaning the voltage is not known.
 const VOLTAGE_UNKNOWN_MV: u16 = u16::MAX;
 
@@ -55,6 +60,16 @@ impl<T> Timed<T> {
     fn age_s(&self, now: Instant) -> f32 {
         now.saturating_duration_since(self.received).as_secs_f32()
     }
+
+    /// A copy of the reading with its `age_s` field, picked out by `age`, as of `now`.
+    fn aged(&self, now: Instant, age: impl FnOnce(&mut T) -> &mut f32) -> T
+    where
+        T: Clone,
+    {
+        let mut value = self.value.clone();
+        *age(&mut value) = self.age_s(now);
+        value
+    }
 }
 
 /// Telemetry from one vehicle, updated message by message. It follows the first
@@ -62,6 +77,7 @@ impl<T> Timed<T> {
 pub struct StateCache {
     waiting_on: String,
     vehicle: Option<Vehicle>,
+    firmware: Option<FirmwareVersion>,
     global: Option<Timed<GlobalPosition>>,
     local: Option<Timed<LocalPosition>>,
     attitude: Option<Timed<Attitude>>,
@@ -78,6 +94,7 @@ impl StateCache {
         Self {
             waiting_on: waiting_on.to_owned(),
             vehicle: None,
+            firmware: None,
             global: None,
             local: None,
             attitude: None,
@@ -96,6 +113,11 @@ impl StateCache {
     /// What kind of vehicle is being followed, once one is heard.
     pub fn kind(&self) -> Option<VehicleKind> {
         self.vehicle.as_ref().map(|v| v.kind)
+    }
+
+    /// Whether the vehicle has reported its firmware version.
+    pub fn knows_firmware(&self) -> bool {
+        self.firmware.is_some()
     }
 
     /// When the last heartbeat arrived, once one has.
@@ -186,6 +208,7 @@ impl StateCache {
                 };
                 self.status.push_back(Timed::new(message, now));
             }
+            MavMessage::AUTOPILOT_VERSION(d) => self.firmware = Some(firmware(d)),
             _ => {}
         }
     }
@@ -197,36 +220,22 @@ impl StateCache {
         Ok(VehicleState {
             system_id: vehicle.system_id,
             kind: vehicle.kind,
+            firmware: self.firmware.clone(),
             armed: vehicle.armed,
             flying: vehicle.flying,
             failsafe: vehicle.failsafe,
             mode: mode_name(vehicle.kind, vehicle.custom_mode),
             link_ok: heartbeat_age <= LINK_STALE_AFTER,
             heartbeat_age_s: heartbeat_age.as_secs_f32(),
-            global: self.global.as_ref().map(|t| GlobalPosition {
-                age_s: t.age_s(now),
-                ..t.value.clone()
-            }),
-            local: self.local.as_ref().map(|t| LocalPosition {
-                age_s: t.age_s(now),
-                ..t.value.clone()
-            }),
-            attitude: self.attitude.as_ref().map(|t| Attitude {
-                age_s: t.age_s(now),
-                ..t.value.clone()
-            }),
-            battery: self.battery.as_ref().map(|t| Battery {
-                age_s: t.age_s(now),
-                ..t.value.clone()
-            }),
-            gps: self.gps.as_ref().map(|t| Gps {
-                age_s: t.age_s(now),
-                ..t.value.clone()
-            }),
-            health: self.health.as_ref().map(|t| Health {
-                age_s: t.age_s(now),
-                ..t.value.clone()
-            }),
+            global: self.global.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
+            local: self.local.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
+            attitude: self
+                .attitude
+                .as_ref()
+                .map(|t| t.aged(now, |v| &mut v.age_s)),
+            battery: self.battery.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
+            gps: self.gps.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
+            health: self.health.as_ref().map(|t| t.aged(now, |v| &mut v.age_s)),
         })
     }
 
@@ -250,10 +259,7 @@ impl StateCache {
             .status
             .iter()
             .rev()
-            .map(|t| StatusMessage {
-                age_s: t.age_s(now),
-                ..t.value.clone()
-            })
+            .map(|t| t.aged(now, |v| &mut v.age_s))
             .collect())
     }
 
@@ -309,6 +315,10 @@ impl StateCache {
             custom_mode: hb.custom_mode,
             last_heartbeat: now,
         });
+        if !was_live {
+            // A vehicle that has been away may have come back with other firmware.
+            self.firmware = None;
+        }
         !was_live
     }
 }
@@ -357,6 +367,31 @@ impl Fleet {
     /// One vehicle's cache.
     pub fn vehicle(&self, system_id: u8) -> Option<&StateCache> {
         self.vehicles.get(&system_id)
+    }
+}
+
+/// Reads the version out of an `AUTOPILOT_VERSION`, whose `flight_sw_version`
+/// packs major, minor, patch and `FIRMWARE_VERSION_TYPE` into one byte each.
+fn firmware(version: &ap::AUTOPILOT_VERSION_DATA) -> FirmwareVersion {
+    let [major, minor, patch, release] = version.flight_sw_version.to_be_bytes();
+    let hash: String = version
+        .flight_custom_version
+        .iter()
+        .take_while(|byte| byte.is_ascii_hexdigit())
+        .map(|byte| char::from(*byte))
+        .collect();
+    FirmwareVersion {
+        major,
+        minor,
+        patch,
+        release: match release {
+            RELEASE_STABLE => ReleaseType::Stable,
+            RELEASE_RC.. => ReleaseType::ReleaseCandidate,
+            RELEASE_BETA.. => ReleaseType::Beta,
+            RELEASE_ALPHA.. => ReleaseType::Alpha,
+            _ => ReleaseType::Dev,
+        },
+        git_hash: (!hash.is_empty()).then_some(hash),
     }
 }
 
@@ -437,6 +472,43 @@ mod tests {
         let (h, m) = copter_hb(1, 4);
         c.apply(&h, &m, t);
         c
+    }
+
+    #[test]
+    fn the_firmware_version_is_read_and_forgotten_when_the_vehicle_returns() {
+        let t = Instant::now();
+        let mut c = adopted(t);
+        assert_eq!(c.state(t).unwrap().firmware, None);
+        let version = ap::AUTOPILOT_VERSION_DATA {
+            // 4.7.1, official release.
+            flight_sw_version: 0x0407_01FF,
+            flight_custom_version: *b"dbe79216",
+            ..Default::default()
+        };
+        c.apply(
+            &header(1, 1),
+            &ap::MavMessage::AUTOPILOT_VERSION(version),
+            t,
+        );
+        let firmware = c.state(t).unwrap().firmware.unwrap();
+        assert_eq!(firmware.to_string(), "4.7.1 stable");
+        assert_eq!(firmware.stable_release(), Some((4, 7, 1)));
+        assert_eq!(firmware.git_hash.as_deref(), Some("dbe79216"));
+
+        let dev = ap::AUTOPILOT_VERSION_DATA {
+            flight_sw_version: 0x0408_0000,
+            ..Default::default()
+        };
+        c.apply(&header(1, 1), &ap::MavMessage::AUTOPILOT_VERSION(dev), t);
+        let firmware = c.state(t).unwrap().firmware.unwrap();
+        assert_eq!(firmware.to_string(), "4.8.0 dev");
+        assert_eq!(firmware.stable_release(), None);
+
+        // Heard again after a silence: it may have been reflashed.
+        let later = t + LINK_STALE_AFTER + Duration::from_secs(1);
+        let (header, heartbeat) = copter_hb(1, 0);
+        c.apply(&header, &heartbeat, later);
+        assert_eq!(c.state(later).unwrap().firmware, None);
     }
 
     #[test]

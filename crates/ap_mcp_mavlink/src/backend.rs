@@ -269,7 +269,21 @@ impl VehicleBackend for MavlinkBackend {
     async fn set_armed(&self, vehicle: VehicleSelector, armed: bool) -> Result<(), BackendError> {
         self.resolve_for_change(vehicle)
             .await?
-            .set_armed(armed)
+            .set_armed(armed, false)
+            .await
+    }
+
+    async fn force_armed(&self, vehicle: VehicleSelector, armed: bool) -> Result<(), BackendError> {
+        self.resolve_for_change(vehicle)
+            .await?
+            .set_armed(armed, true)
+            .await
+    }
+
+    async fn start_mission(&self, vehicle: VehicleSelector) -> Result<(), BackendError> {
+        self.resolve_for_change(vehicle)
+            .await?
+            .start_mission()
             .await
     }
 

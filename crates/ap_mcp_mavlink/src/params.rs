@@ -115,7 +115,7 @@ impl Target {
         if (stored - value).abs() > SAME_VALUE_TOLERANCE.max(value.abs() * SAME_VALUE_TOLERANCE) {
             return Err(BackendError::Rejected {
                 what: format!("setting {name} to {value}"),
-                reason: format!("it kept {stored}"),
+                reason: format!("it stored {stored} instead"),
             });
         }
         Ok(stored)
@@ -154,12 +154,14 @@ impl Target {
         self.link.send(&request_all).await?;
 
         for round in 0..=LIST_FILL_ROUNDS {
-            // Collect until every index is in, or the vehicle goes quiet.
+            // Collect until every index is in, or no more of the list arrives. Other
+            // traffic does not count, or a busy link would never be seen to go quiet.
+            let mut quiet_at = tokio::time::Instant::now() + LIST_QUIET_PERIOD;
             loop {
                 if count.is_some_and(|count| by_index.len() >= usize::from(count)) {
                     break;
                 }
-                match tokio::time::timeout(LIST_QUIET_PERIOD, messages.recv()).await {
+                match tokio::time::timeout_at(quiet_at, messages.recv()).await {
                     Ok(Ok((header, MavMessage::PARAM_VALUE(value)))) if self.sent(&header) => {
                         // Replies to single reads use index 65535 and are not part of the list.
                         if value.param_index < value.param_count
@@ -168,6 +170,7 @@ impl Target {
                             count = Some(value.param_count);
                             by_index
                                 .insert(value.param_index, (name.to_owned(), value.param_value));
+                            quiet_at = tokio::time::Instant::now() + LIST_QUIET_PERIOD;
                         }
                     }
                     Ok(Ok(_)) | Ok(Err(RecvError::Lagged(_))) => {}
