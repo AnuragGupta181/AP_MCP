@@ -16,7 +16,7 @@ use std::time::Duration;
 use ap_mcp::param_docs::{DocSource, ParamDocs};
 use ap_mcp::server::ApMcpServer;
 use ap_mcp::skills::builtin_registry;
-use ap_mcp_core::{Profile, Safety, SkillContext};
+use ap_mcp_core::{Limits, Profile, Safety, SkillContext};
 use ap_mcp_mavlink::{MavlinkBackend, MavlinkOptions, Role, ap};
 use mavlink::{AsyncMavConnection, MavHeader};
 use rmcp::ServiceExt;
@@ -199,14 +199,29 @@ impl Drop for Sitl {
 
 /// Connects an MCP client to a read-only server that uses `backend`.
 async fn connect(backend: Arc<MavlinkBackend>) -> RunningService<RoleClient, ()> {
-    connect_with(backend, Safety::default()).await
+    connect_with(backend, readonly()).await
 }
 
-/// The flight profile with default limits, on simulators only.
+/// The read-only profile.
+fn readonly() -> Safety {
+    Safety {
+        profile: Profile::Readonly,
+        ..Safety::default()
+    }
+}
+
+/// Every tool, with every optional restriction switched on.
 fn flight() -> Safety {
     Safety {
         profile: Profile::Flight,
-        ..Safety::default()
+        simulators_only: true,
+        autonomous_modes_only: true,
+        protect_parameters: true,
+        limits: Limits {
+            max_altitude_m: Some(30.0),
+            max_distance_m: Some(200.0),
+            max_speed_m_s: Some(10.0),
+        },
     }
 }
 
@@ -364,9 +379,30 @@ async fn a_parameter_the_vehicle_does_not_have_is_explained() {
     let sitl = Sitl::start("missing-parameter");
     let client = connect(sitl.backend()).await;
     state_where(&client, "the vehicle", BOOT, |_| true).await;
-    let result = call(&client, "get_parameter", json!({"name": "NOT_A_PARAM"})).await;
+    // ArduPilot renamed this one, so a name from an older release is not there.
+    let result = call(&client, "get_parameter", json!({"name": "ARMING_CHECK"})).await;
     assert_eq!(result.is_error, Some(true));
-    assert!(text(&result).contains("may not exist"), "{}", text(&result));
+    let said = text(&result);
+    assert!(
+        said.contains("ARMING_CHECK is not a parameter of this vehicle"),
+        "{said}"
+    );
+    assert!(said.contains("ARMING_SKIPCHK"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ArduCopter SITL"]
+async fn the_vehicle_reports_its_firmware_version() {
+    let sitl = Sitl::start("firmware-version");
+    let client = connect(sitl.backend()).await;
+    let result = state_where(&client, "the firmware version", BOOT, |s| {
+        !s["firmware"].is_null()
+    })
+    .await;
+    let firmware = &result.structured_content.as_ref().unwrap()["firmware"];
+    assert!(number(&firmware["major"]) >= 4.0, "{firmware}");
+    // The simulator is built from the development branch.
+    assert_eq!(firmware["release"], "Dev", "{firmware}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -494,7 +530,10 @@ async fn parameters_are_listed_changed_and_protected() {
     assert!(said.contains("FENCE_"), "{said}");
     let missing = json!({"name": "NOT_A_PARAM", "value": 1});
     let said = refused(&client, "set_parameter", missing).await;
-    assert!(said.contains("may not exist"), "{said}");
+    assert!(
+        said.contains("is not a parameter of this vehicle"),
+        "{said}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -539,8 +578,10 @@ async fn a_copter_is_flown_within_the_limits_and_landed() {
     );
     assert!(number(&state["global"]["alt_rel_m"]) > 3.5, "{state}");
 
-    let said = refused(&client, "disarm", json!({})).await;
-    assert!(said.contains("flying"), "{said}");
+    // The server passes a disarm on; it is the Copter that refuses it in flight.
+    refused(&client, "disarm", json!({})).await;
+    let (said, state) = done(&client, "get_vehicle_state", json!({})).await;
+    assert_eq!(state["armed"], true, "{said}");
     let (said, health) = done(&client, "get_health_summary", json!({})).await;
     assert_eq!(health["prearm_ok"], true, "{said}");
 
@@ -615,6 +656,80 @@ async fn a_copter_is_flown_within_the_limits_and_landed() {
     let down = json!({"armed": false, "flying": false, "timeout_s": 120});
     let (said, landed) = done(&client, "wait_until", down).await;
     assert_eq!(landed["met"], true, "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ArduCopter SITL"]
+async fn with_no_restrictions_the_vehicle_accepts_what_the_server_once_refused() {
+    let sitl = Sitl::start_as("unrestricted", 1, FAST);
+    let client = connect_with(sitl.backend(), Safety::default()).await;
+    wait_until_located(&client).await;
+
+    for (name, value) in [("DISARM_DELAY", 0.0), ("ARMING_SKIPCHK", -1.0)] {
+        let args = json!({"name": name, "value": value});
+        let (said, changed) = done(&client, "set_parameter", args).await;
+        assert_eq!(changed["value"], value, "{said}");
+    }
+
+    // A servo command, and a waypoint about 1.1 km away and 150 m up.
+    let mission = json!({"items": [
+        {"command": "TAKEOFF", "alt_m": 150},
+        {"command": "DO_SET_SERVO", "param1": 9, "param2": 1900},
+        {"command": "WAYPOINT", "lat_deg": HOME_LAT_DEG + 0.01, "lon_deg": HOME_LON_DEG,
+         "alt_m": 150}
+    ]});
+    let (said, uploaded) = done(&client, "set_mission", mission).await;
+    assert!(said.contains("holds 3 after home"), "{said}");
+    let (_, read) = done(&client, "get_mission", json!({})).await;
+    assert_eq!(read["items"], uploaded["items"]);
+    let servo = &read["items"][2];
+    assert_eq!(servo["command"], "DO_SET_SERVO");
+    assert_eq!(
+        (&servo["param1"], &servo["param2"]),
+        (&json!(9.0), &json!(1900.0))
+    );
+
+    let (said, _) = done(&client, "arm", json!({})).await;
+    assert!(said.starts_with("Armed"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ArduCopter SITL"]
+async fn a_mission_is_started_from_the_ground_and_the_motors_can_be_stopped_by_force() {
+    let sitl = Sitl::start_as("start-mission", 1, FAST);
+    let client = connect_with(sitl.backend(), Safety::default()).await;
+    wait_until_located(&client).await;
+
+    let mission = json!({"items": [
+        {"command": "TAKEOFF", "alt_m": 10},
+        {"command": "LOITER_UNLIM"}
+    ]});
+    done(&client, "set_mission", mission).await;
+    // The vehicle refuses to arm until its own checks pass.
+    let started = wait_for("the mission to start", Duration::from_secs(120), || async {
+        let result = call(&client, "start_mission", json!({})).await;
+        if result.is_error == Some(true) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            return None;
+        }
+        Some(result)
+    })
+    .await;
+    assert!(
+        text(&started).starts_with("Mission started"),
+        "{}",
+        text(&started)
+    );
+    assert_eq!(started.structured_content.unwrap()["state"]["mode"], "AUTO");
+    let climbing = json!({"flying": true, "alt_rel_m": 10, "timeout_s": 60});
+    let (said, climbed) = done(&client, "wait_until", climbing).await;
+    assert_eq!(climbed["met"], true, "{said}");
+
+    // An ordinary disarm is refused in flight; a forced one stops the motors.
+    refused(&client, "disarm", json!({})).await;
+    let (said, stopped) = done(&client, "force_disarm", json!({})).await;
+    assert!(said.starts_with("Disarmed by force"), "{said}");
+    assert_eq!(stopped["state"]["armed"], false);
 }
 
 #[tokio::test(flavor = "multi_thread")]
