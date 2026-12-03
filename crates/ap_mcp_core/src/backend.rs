@@ -88,6 +88,10 @@ pub trait VehicleBackend: Send + Sync {
     /// Arms or disarms. Never forces: the vehicle's own checks apply.
     async fn set_armed(&self, vehicle: VehicleSelector, armed: bool) -> Result<(), BackendError>;
 
+    /// Arms or disarms past the vehicle's own checks. A forced disarm stops
+    /// the motors even in flight.
+    async fn force_armed(&self, vehicle: VehicleSelector, armed: bool) -> Result<(), BackendError>;
+
     /// Changes flight mode by name.
     async fn set_mode(&self, vehicle: VehicleSelector, mode: &str) -> Result<(), BackendError>;
 
@@ -135,6 +139,9 @@ pub trait VehicleBackend: Send + Sync {
 
     /// Removes the mission.
     async fn clear_mission(&self, vehicle: VehicleSelector) -> Result<(), BackendError>;
+
+    /// Starts or resumes the stored mission. The vehicle must be armed.
+    async fn start_mission(&self, vehicle: VehicleSelector) -> Result<(), BackendError>;
 
     /// Chooses the mission item the vehicle continues from.
     async fn set_current_mission_item(

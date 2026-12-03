@@ -17,6 +17,56 @@ pub enum VehicleKind {
     Other,
 }
 
+/// How finished a firmware build is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum ReleaseType {
+    /// Built from development code.
+    Dev,
+    /// An alpha build.
+    Alpha,
+    /// A beta build.
+    Beta,
+    /// A release candidate.
+    ReleaseCandidate,
+    /// An official stable release.
+    Stable,
+}
+
+/// The firmware a vehicle reports it is running.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct FirmwareVersion {
+    /// Major version number.
+    pub major: u8,
+    /// Minor version number.
+    pub minor: u8,
+    /// Patch version number.
+    pub patch: u8,
+    /// How finished the build is.
+    pub release: ReleaseType,
+    /// The start of the git hash it was built from, when reported.
+    pub git_hash: Option<String>,
+}
+
+impl FirmwareVersion {
+    /// The version numbers, when this is an official stable release.
+    pub fn stable_release(&self) -> Option<(u8, u8, u8)> {
+        (self.release == ReleaseType::Stable).then_some((self.major, self.minor, self.patch))
+    }
+}
+
+impl std::fmt::Display for FirmwareVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let release = match self.release {
+            ReleaseType::Dev => "dev",
+            ReleaseType::Alpha => "alpha",
+            ReleaseType::Beta => "beta",
+            ReleaseType::ReleaseCandidate => "rc",
+            ReleaseType::Stable => "stable",
+        };
+        write!(f, "{}.{}.{} {release}", self.major, self.minor, self.patch)
+    }
+}
+
 /// Position from the global estimate.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GlobalPosition {
@@ -99,6 +149,8 @@ pub struct VehicleState {
     pub system_id: u8,
     /// Class of vehicle.
     pub kind: VehicleKind,
+    /// The firmware version, once the vehicle has reported it.
+    pub firmware: Option<FirmwareVersion>,
     /// Whether the motors are armed.
     pub armed: bool,
     /// Whether the vehicle reports that it is off the ground or moving.

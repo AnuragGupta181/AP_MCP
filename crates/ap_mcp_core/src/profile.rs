@@ -6,9 +6,9 @@ use crate::SkillInfo;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Profile {
     /// Skills that only read from the vehicle.
-    #[default]
     Readonly,
     /// Every skill, including those that fly and configure the vehicle.
+    #[default]
     Flight,
 }
 

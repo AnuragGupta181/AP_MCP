@@ -84,6 +84,7 @@ impl FakeBackend {
         VehicleState {
             system_id: FAKE_SYSTEM_ID,
             kind: VehicleKind::Copter,
+            firmware: None,
             armed: false,
             flying: false,
             failsafe: false,
@@ -299,6 +300,15 @@ impl VehicleBackend for FakeBackend {
         Ok(())
     }
 
+    async fn force_armed(&self, vehicle: VehicleSelector, armed: bool) -> Result<(), BackendError> {
+        let mut inner = self.vehicle(vehicle)?;
+        if !self.ignores_commands {
+            inner.state.armed = armed;
+        }
+        inner.actions.push(format!("force_armed {armed}"));
+        Ok(())
+    }
+
     async fn set_mode(&self, vehicle: VehicleSelector, mode: &str) -> Result<(), BackendError> {
         let mut inner = self.vehicle(vehicle)?;
         if !self.ignores_commands {
@@ -360,8 +370,7 @@ impl VehicleBackend for FakeBackend {
         right_m_s: f32,
         down_m_s: f32,
     ) -> Result<(), BackendError> {
-        let mut inner = self.vehicle(vehicle)?;
-        inner
+        self.vehicle(vehicle)?
             .actions
             .push(format!("set_velocity {forward_m_s} {right_m_s} {down_m_s}"));
         Ok(())
@@ -373,8 +382,7 @@ impl VehicleBackend for FakeBackend {
         yaw_deg: f32,
         relative: bool,
     ) -> Result<(), BackendError> {
-        let mut inner = self.vehicle(vehicle)?;
-        inner
+        self.vehicle(vehicle)?
             .actions
             .push(format!("set_yaw {yaw_deg} relative={relative}"));
         Ok(())
@@ -411,6 +419,15 @@ impl VehicleBackend for FakeBackend {
         let mut inner = self.vehicle(vehicle)?;
         inner.mission.clear();
         inner.actions.push("clear_mission".to_owned());
+        Ok(())
+    }
+
+    async fn start_mission(&self, vehicle: VehicleSelector) -> Result<(), BackendError> {
+        let mut inner = self.vehicle(vehicle)?;
+        if !self.ignores_commands {
+            inner.state.mode = "AUTO".to_owned();
+        }
+        inner.actions.push("start_mission".to_owned());
         Ok(())
     }
 

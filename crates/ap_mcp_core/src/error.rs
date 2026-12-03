@@ -43,7 +43,7 @@ pub enum BackendError {
     /// The backend was told to change simulators only, and this is not one.
     #[error(
         "the vehicle does not report itself as a simulator, and the server was started \
-         without --allow-real-vehicle"
+         with --simulators-only"
     )]
     RealVehicle,
 

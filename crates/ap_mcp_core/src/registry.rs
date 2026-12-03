@@ -123,7 +123,7 @@ impl SkillRegistry {
             }
             .into());
         }
-        if info.class.changes_vehicle() && !ctx.safety.allow_real_vehicle {
+        if info.class.changes_vehicle() && ctx.safety.simulators_only {
             let vehicle = args
                 .get(SYSTEM_ID_ARG)
                 .and_then(Value::as_u64)
@@ -132,7 +132,7 @@ impl SkillRegistry {
                 return Err(SkillError::Refused {
                     tool: name.to_owned(),
                     reason: "the vehicle does not report itself as a simulator, and the server \
-                             was started without --allow-real-vehicle"
+                             was started with --simulators-only"
                         .to_owned(),
                 });
             }
@@ -157,7 +157,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{FakeBackend, Limits, Safety, SafetyClass};
+    use crate::{FakeBackend, Safety, SafetyClass};
 
     struct Echo;
 
@@ -268,39 +268,45 @@ mod tests {
         registry.call(name, &ctx, args).await
     }
 
-    const FLIGHT: Safety = Safety {
-        profile: Profile::Flight,
-        allow_real_vehicle: false,
-        allow_auto_mode: false,
-        limits: Limits::DEFAULT,
-    };
+    fn simulators_only() -> Safety {
+        Safety {
+            simulators_only: true,
+            ..Safety::default()
+        }
+    }
 
     #[tokio::test]
     async fn the_flight_profile_runs_a_skill_that_changes_a_simulated_vehicle() {
-        let out = call_with(&reg(), FakeBackend::new(), FLIGHT, "arm", json!({})).await;
+        let out = call_with(
+            &reg(),
+            FakeBackend::new(),
+            simulators_only(),
+            "arm",
+            json!({}),
+        )
+        .await;
         assert_eq!(out.unwrap().summary, "armed");
     }
 
     #[tokio::test]
-    async fn a_real_vehicle_is_not_changed_without_the_second_switch() {
+    async fn a_real_vehicle_is_changed_unless_the_server_is_kept_to_simulators() {
         let real = || FakeBackend::new().real_vehicle();
-        let e = call_with(&reg(), real(), FLIGHT, "arm", json!({}))
+        assert!(call(&reg(), real(), "arm", json!({})).await.is_ok());
+
+        let e = call_with(&reg(), real(), simulators_only(), "arm", json!({}))
             .await
             .unwrap_err();
         assert!(matches!(e, SkillError::Refused { .. }));
-        assert!(e.to_string().contains("--allow-real-vehicle"), "{e}");
-
-        let allowing = Safety {
-            allow_real_vehicle: true,
-            ..FLIGHT
-        };
-        assert!(
-            call_with(&reg(), real(), allowing, "arm", json!({}))
-                .await
-                .is_ok()
-        );
-        // Reading a real vehicle never needs the switch.
-        let read = call_with(&reg(), real(), FLIGHT, "echo", json!({"text": "hi"})).await;
+        assert!(e.to_string().contains("--simulators-only"), "{e}");
+        // Reading a real vehicle is never held back.
+        let read = call_with(
+            &reg(),
+            real(),
+            simulators_only(),
+            "echo",
+            json!({"text": "hi"}),
+        )
+        .await;
         assert!(read.is_ok());
     }
 
@@ -366,7 +372,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_skill_outside_the_profile_is_refused_even_when_called_by_name() {
-        let e = call(&reg(), FakeBackend::new(), "arm", json!({}))
+        let readonly = Safety {
+            profile: Profile::Readonly,
+            ..Safety::default()
+        };
+        let e = call_with(&reg(), FakeBackend::new(), readonly, "arm", json!({}))
             .await
             .unwrap_err();
         assert!(matches!(e, SkillError::NotInProfile(..)));
