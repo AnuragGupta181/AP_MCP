@@ -59,26 +59,27 @@ jobs:
           revision=$(git ls-remote https://github.com/ArduPilot/ardupilot.git refs/heads/master | cut -f1)
           test -n "$revision"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      # The simulator only needs rebuilding when ArduPilot master has moved.
+      # The simulator only needs rebuilding when ArduPilot master has moved. ArduPilot is
+      # kept outside target/, which the Rust cache above saves and restores without .git.
       - name: Restore a simulator built from that revision
         id: simulator
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            target/ardupilot/build/sitl/bin/arducopter
-            target/ardupilot/Tools/autotest/default_params/copter.parm
-          key: arducopter-sitl-${{ runner.os }}-${{ steps.ardupilot.outputs.revision }}
+            ~/ardupilot/build/sitl/bin/arducopter
+            ~/ardupilot/Tools/autotest/default_params/copter.parm
+          key: arducopter-sitl-home-${{ runner.os }}-${{ steps.ardupilot.outputs.revision }}
       - name: Clone ArduPilot master
         if: steps.simulator.outputs.cache-hit != 'true'
-        run: tests/clone_ardupilot.sh
+        run: tests/clone_ardupilot.sh "$HOME/ardupilot"
       - name: Install ArduPilot SITL prerequisites
         if: steps.simulator.outputs.cache-hit != 'true'
-        run: tests/install_ardupilot_prereqs.sh
+        run: tests/install_ardupilot_prereqs.sh "$HOME/ardupilot"
       - name: Build ArduCopter SITL
         if: steps.simulator.outputs.cache-hit != 'true'
-        run: tests/build_ardupilot_sitl.sh
+        run: tests/build_ardupilot_sitl.sh "$HOME/ardupilot"
       - name: Test against ArduCopter SITL
-        run: tests/run_sitl_tests.sh
+        run: tests/run_sitl_tests.sh "$HOME/ardupilot"
       - name: Upload simulator logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
