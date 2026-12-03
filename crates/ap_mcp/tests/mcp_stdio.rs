@@ -10,7 +10,7 @@ use std::time::Duration;
 use ap_mcp::param_docs::{DocSource, ParamDocs};
 use ap_mcp::server::{ApMcpServer, instructions};
 use ap_mcp::skills::builtin_registry;
-use ap_mcp_core::{FakeBackend, Profile, Safety, SkillContext};
+use ap_mcp_core::{FakeBackend, Limits, Profile, Safety, SkillContext};
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::{ServiceError, ServiceExt};
@@ -19,13 +19,28 @@ use serde_json::{Value, json};
 const PIPE_BYTES: usize = 64 * 1024;
 
 async fn connect(backend: FakeBackend) -> RunningService<RoleClient, ()> {
-    connect_with(backend, Safety::default()).await
+    connect_with(backend, readonly()).await
 }
 
+fn readonly() -> Safety {
+    Safety {
+        profile: Profile::Readonly,
+        ..Safety::default()
+    }
+}
+
+/// Every tool, with every optional restriction switched on.
 fn flight() -> Safety {
     Safety {
         profile: Profile::Flight,
-        ..Safety::default()
+        simulators_only: true,
+        autonomous_modes_only: true,
+        protect_parameters: true,
+        limits: Limits {
+            max_altitude_m: Some(30.0),
+            max_distance_m: Some(200.0),
+            max_speed_m_s: Some(10.0),
+        },
     }
 }
 
@@ -91,7 +106,7 @@ async fn the_read_only_profile_lists_only_tools_that_cannot_change_a_vehicle() {
 async fn the_flight_profile_marks_the_tools_a_host_should_ask_about() {
     let client = connect_with(FakeBackend::new(), flight()).await;
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 30);
+    assert_eq!(tools.len(), 33);
     let destructive = |name: &str| {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
         tool.annotations.as_ref().unwrap().destructive_hint
@@ -136,19 +151,49 @@ async fn a_flying_tool_called_in_the_read_only_profile_is_refused_not_run() {
 }
 
 #[tokio::test]
-async fn the_server_introduces_itself_and_its_limits() {
+async fn the_server_introduces_itself_and_its_restrictions() {
     let client = connect(FakeBackend::new()).await;
     let info = client.peer_info().unwrap();
     assert_eq!(info.server_info.as_ref().unwrap().name, "ap_mcp");
     let told = info.instructions.clone().unwrap();
-    assert_eq!(told, instructions(&Safety::default()));
+    assert_eq!(told, instructions(&readonly()));
     assert!(told.contains("read-only"));
 
     let client = connect_with(FakeBackend::new(), flight()).await;
     let told = client.peer_info().unwrap().instructions.clone().unwrap();
-    assert!(told.contains("flight profile"));
     assert!(told.contains("above 30 m"));
-    assert!(told.contains("only work on a simulated vehicle"));
+    assert!(told.contains("only work on a simulator"));
+    assert!(told.contains("pilot-flown modes cannot be selected"));
+
+    let client = connect_with(FakeBackend::new(), Safety::default()).await;
+    let told = client.peer_info().unwrap().instructions.clone().unwrap();
+    assert!(told.contains("arm, fly and configure vehicles, real or simulated"));
+    assert!(told.contains("applies no limits of its own"));
+}
+
+#[tokio::test]
+async fn direct_commands_are_offered_as_prompts_that_name_one_tool() {
+    let client = connect_with(FakeBackend::new(), Safety::default()).await;
+    let prompts = client.list_all_prompts().await.unwrap();
+    let names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["rtl", "land", "hold", "disarm", "force_disarm", "force_arm"]
+    );
+
+    let mut request = rmcp::model::GetPromptRequestParams::new("rtl");
+    request.arguments = json!({"system_id": "3"}).as_object().cloned();
+    let prompt = client.get_prompt(request).await.unwrap();
+    let said = format!("{:?}", prompt.messages);
+    assert!(said.contains("return_to_launch"), "{said}");
+    assert!(said.contains("system_id 3"), "{said}");
+
+    let unknown = rmcp::model::GetPromptRequestParams::new("fly_to_the_moon");
+    assert!(client.get_prompt(unknown).await.is_err());
+
+    // A server that cannot change the vehicle offers none of them.
+    let client = connect(FakeBackend::new()).await;
+    assert!(client.list_all_prompts().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -189,7 +234,9 @@ async fn every_successful_tool_returns_a_summary_and_a_structured_object() {
             blocks[0].text
         );
         let as_text: Value = serde_json::from_str(&blocks[1].text).unwrap();
-        assert_eq!(Some(as_text), result.structured_content, "{tool}");
+        assert_eq!(Some(&as_text), result.structured_content.as_ref(), "{tool}");
+        // Hosts that pass only the structured data must still get the summary.
+        assert_eq!(as_text["summary"], blocks[0].text, "{tool}");
     }
     let status = call(&client, "get_status_messages", json!({}))
         .await

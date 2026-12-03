@@ -15,7 +15,7 @@ anyhow = "1"
 ap_mcp_core = { path = "crates/ap_mcp_core" }
 ap_mcp_mavlink = { path = "crates/ap_mcp_mavlink" }
 async-trait = "0.1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 mavlink = { version = "0.21", default-features = false, features = [
     "std",
     "tokio",
@@ -28,6 +28,7 @@ num-traits = "0.2"
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
+roxmltree = "0.20"
 serde_json = "1"
 serialport = { version = "4", default-features = false }
 thiserror = "2"

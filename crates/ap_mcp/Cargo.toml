@@ -16,6 +16,7 @@ clap = { workspace = true }
 rmcp = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
+roxmltree = { workspace = true }
 serde_json = { workspace = true }
 serialport = { workspace = true }
 tokio = { workspace = true }

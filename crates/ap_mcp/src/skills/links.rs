@@ -16,11 +16,9 @@ use super::common::{invalid_args, to_data};
 #[serde(deny_unknown_fields)]
 pub struct NoArgs {}
 
-/// Lists every vehicle heard on any connection.
-pub struct ListVehicles;
-
-impl ListVehicles {
-    const NAME: &'static str = "list_vehicles";
+unit_skill! {
+    /// Lists every vehicle heard on any connection.
+    ListVehicles = "list_vehicles"
 }
 
 #[async_trait]
@@ -58,11 +56,9 @@ impl Skill for ListVehicles {
     }
 }
 
-/// Lists the connections the server has open or is trying to open.
-pub struct ListLinks;
-
-impl ListLinks {
-    const NAME: &'static str = "list_links";
+unit_skill! {
+    /// Lists the connections the server has open or is trying to open.
+    ListLinks = "list_links"
 }
 
 #[async_trait]
@@ -104,11 +100,9 @@ impl Skill for ListLinks {
     }
 }
 
-/// Lists the serial ports on this computer.
-pub struct ListSerialPorts;
-
-impl ListSerialPorts {
-    const NAME: &'static str = "list_serial_ports";
+unit_skill! {
+    /// Lists the serial ports on this computer.
+    ListSerialPorts = "list_serial_ports"
 }
 
 #[async_trait]
@@ -154,11 +148,9 @@ impl Skill for ListSerialPorts {
     }
 }
 
-/// Opens another connection.
-pub struct Connect;
-
-impl Connect {
-    const NAME: &'static str = "connect";
+unit_skill! {
+    /// Opens another connection.
+    Connect = "connect"
 }
 
 /// Arguments for [`Connect`].
@@ -200,11 +192,9 @@ impl Skill for Connect {
     }
 }
 
-/// Closes a connection.
-pub struct Disconnect;
-
-impl Disconnect {
-    const NAME: &'static str = "disconnect";
+unit_skill! {
+    /// Closes a connection.
+    Disconnect = "disconnect"
 }
 
 /// Arguments for [`Disconnect`].

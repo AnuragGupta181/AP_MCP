@@ -1,5 +1,17 @@
 //! The skills this server offers as MCP tools.
 
+/// Declares a skill that holds no data, with `NAME` as its tool name.
+macro_rules! unit_skill {
+    ($(#[$doc:meta])* $skill:ident = $name:literal) => {
+        $(#[$doc])*
+        pub struct $skill;
+
+        impl $skill {
+            const NAME: &'static str = $name;
+        }
+    };
+}
+
 mod common;
 mod flight;
 mod info;
@@ -13,8 +25,8 @@ use std::sync::Arc;
 use ap_mcp_core::{RegistryError, SkillRegistry};
 
 pub use flight::{
-    Arm, ArmAndTakeoff, Disarm, Goto, Hold, Land, MoveRelative, MoveVelocity, ReturnToLaunch,
-    SetMode, SetSpeed, SetYaw, Takeoff,
+    Arm, ArmAndTakeoff, Disarm, ForceArm, ForceDisarm, Goto, Hold, Land, MoveRelative,
+    MoveVelocity, ReturnToLaunch, SetMode, SetSpeed, SetYaw, StartMission, Takeoff,
 };
 pub use info::{GetParameter, GetStatusMessages, GetVehicleState};
 pub use links::{Connect, Disconnect, ListLinks, ListSerialPorts, ListVehicles};
@@ -31,7 +43,9 @@ pub fn builtin_registry(docs: Arc<ParamDocs>) -> Result<SkillRegistry, RegistryE
     registry.register(GetStatusMessages)?;
     registry.register(GetHealthSummary)?;
     registry.register(WaitUntil)?;
-    registry.register(GetParameter)?;
+    registry.register(GetParameter {
+        docs: Arc::clone(&docs),
+    })?;
     registry.register(ListParameters)?;
     registry.register(SearchParameters {
         docs: Arc::clone(&docs),
@@ -46,6 +60,8 @@ pub fn builtin_registry(docs: Arc<ParamDocs>) -> Result<SkillRegistry, RegistryE
 
     registry.register(Arm)?;
     registry.register(Disarm)?;
+    registry.register(ForceArm)?;
+    registry.register(ForceDisarm)?;
     registry.register(Takeoff)?;
     registry.register(ArmAndTakeoff)?;
     registry.register(SetMode)?;
@@ -62,6 +78,7 @@ pub fn builtin_registry(docs: Arc<ParamDocs>) -> Result<SkillRegistry, RegistryE
     registry.register(SetMission)?;
     registry.register(ClearMission)?;
     registry.register(SetCurrentMissionItem)?;
+    registry.register(StartMission)?;
     Ok(registry)
 }
 
@@ -116,7 +133,7 @@ mod tests {
     fn the_flight_profile_adds_the_tools_that_fly_and_configure() {
         let registry = registry();
         let tools = registry.tools(Profile::Flight, ALL);
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 33);
         let of_class = |class: SafetyClass| -> Vec<&str> {
             tools
                 .iter()
@@ -132,6 +149,18 @@ mod tests {
             of_class(SafetyClass::Configure),
             vec!["clear_mission", "set_mission", "set_parameter"]
         );
+    }
+
+    #[test]
+    fn no_description_has_lost_a_line_break() {
+        for tool in registry().tools(Profile::Flight, ALL) {
+            let description = tool.info.description;
+            assert!(
+                !description.contains("  "),
+                "{}: {description}",
+                tool.info.name
+            );
+        }
     }
 
     #[test]

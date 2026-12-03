@@ -6,6 +6,7 @@ use ap_mcp_core::{
     GlobalPosition, LocalPosition, SkillContext, SkillError, SkillOutput, VehicleSelector,
     VehicleState,
 };
+use ap_mcp_mavlink::MAX_PARAM_NAME_LEN;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -20,6 +21,8 @@ pub(crate) const SETTLE_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_POSITION_AGE_S: f32 = 3.0;
 /// A height counts as reached inside this distance.
 pub(crate) const ALTITUDE_TOLERANCE_M: f32 = 1.0;
+/// The mode in which the vehicle flies the stored mission.
+pub(crate) const AUTO: &str = "AUTO";
 /// Metres in one degree of latitude.
 const METRES_PER_DEGREE: f64 = 111_319.5;
 
@@ -43,6 +46,18 @@ pub(crate) fn refused(tool: &str, reason: impl Into<String>) -> SkillError {
         tool: tool.to_owned(),
         reason: reason.into(),
     }
+}
+
+/// Tidies a parameter name the way the vehicle spells it.
+pub(crate) fn tidy_name(tool: &str, name: &str) -> Result<String, SkillError> {
+    let name = name.trim().to_ascii_uppercase();
+    if name.is_empty() || name.len() > MAX_PARAM_NAME_LEN {
+        return Err(invalid_args(
+            tool,
+            format!("name must be 1 to {MAX_PARAM_NAME_LEN} characters, got '{name}'"),
+        ));
+    }
+    Ok(name)
 }
 
 /// The number of results a tool was asked for, `default` when none was
@@ -181,16 +196,33 @@ pub(crate) mod testing {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use ap_mcp_core::{FakeBackend, Profile, Safety, SkillContext, SkillError, SkillOutput};
+    use ap_mcp_core::{
+        FakeBackend, Limits, Profile, Safety, SkillContext, SkillError, SkillOutput,
+    };
     use serde_json::Value;
 
     use crate::param_docs::{ParamDocs, tests::sample};
     use crate::skills::builtin_registry;
 
-    /// The flight profile with default limits, on simulators only.
+    /// Every tool, with every optional restriction switched on.
     pub(crate) fn flight() -> Safety {
         Safety {
             profile: Profile::Flight,
+            simulators_only: true,
+            autonomous_modes_only: true,
+            protect_parameters: true,
+            limits: Limits {
+                max_altitude_m: Some(30.0),
+                max_distance_m: Some(200.0),
+                max_speed_m_s: Some(10.0),
+            },
+        }
+    }
+
+    /// The read-only profile.
+    pub(crate) fn readonly() -> Safety {
+        Safety {
+            profile: Profile::Readonly,
             ..Safety::default()
         }
     }
@@ -202,12 +234,23 @@ pub(crate) mod testing {
         tool: &str,
         args: Value,
     ) -> Result<SkillOutput, SkillError> {
+        call_with_docs(backend, safety, ParamDocs::fixed(sample()), tool, args).await
+    }
+
+    /// As [`call_with`], with the parameter documentation given.
+    pub(crate) async fn call_with_docs(
+        backend: &FakeBackend,
+        safety: Safety,
+        docs: ParamDocs,
+        tool: &str,
+        args: Value,
+    ) -> Result<SkillOutput, SkillError> {
         let ctx = SkillContext {
             backend: Arc::new(backend.clone()),
             safety,
             motion_wait: Duration::ZERO,
         };
-        builtin_registry(Arc::new(ParamDocs::fixed(sample())))
+        builtin_registry(Arc::new(docs))
             .unwrap()
             .call(tool, &ctx, args)
             .await
@@ -219,7 +262,7 @@ pub(crate) mod testing {
         tool: &str,
         args: Value,
     ) -> Result<SkillOutput, SkillError> {
-        call_with(backend, Safety::default(), tool, args).await
+        call_with(backend, readonly(), tool, args).await
     }
 
     /// Calls a tool in the flight profile.

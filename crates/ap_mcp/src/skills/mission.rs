@@ -9,11 +9,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::common::{VehicleArgs, invalid_args, offset_m, recent_position, refused};
+use super::common::{AUTO, VehicleArgs, invalid_args, offset_m, recent_position, refused};
 
-/// `MAV_CMD` numbers and the names this server gives them. Only these can be
-/// uploaded, because only these are checked against the limits; commands that
-/// move servos, switch the fence or set home are left out on purpose.
+/// `MAV_CMD` numbers and the names this server gives them. A command without
+/// a name here is given and shown by its number.
 const COMMANDS: &[(u16, &str)] = &[
     (WAYPOINT, "WAYPOINT"),
     (LOITER_UNLIM, "LOITER_UNLIM"),
@@ -26,6 +25,25 @@ const COMMANDS: &[(u16, &str)] = &[
     (DO_JUMP, "DO_JUMP"),
     (DO_CHANGE_SPEED, "DO_CHANGE_SPEED"),
     (DO_LAND_START, "DO_LAND_START"),
+    (31, "LOITER_TO_ALT"),
+    (82, "SPLINE_WAYPOINT"),
+    (92, "GUIDED_ENABLE"),
+    (94, "PAYLOAD_PLACE"),
+    (112, "CONDITION_DELAY"),
+    (114, "CONDITION_DISTANCE"),
+    (115, "CONDITION_YAW"),
+    (179, "DO_SET_HOME"),
+    (181, "DO_SET_RELAY"),
+    (182, "DO_REPEAT_RELAY"),
+    (183, "DO_SET_SERVO"),
+    (184, "DO_REPEAT_SERVO"),
+    (201, "DO_SET_ROI"),
+    (205, "DO_MOUNT_CONTROL"),
+    (206, "DO_SET_CAM_TRIGG_DIST"),
+    (207, "DO_FENCE_ENABLE"),
+    (208, "DO_PARACHUTE"),
+    (211, "DO_GRIPPER"),
+    (218, "DO_AUX_FUNCTION"),
 ];
 /// Commands whose latitude, longitude and altitude place the vehicle.
 const POSITION_COMMANDS: &[u16] = &[
@@ -49,8 +67,6 @@ const DELAY: u16 = 93;
 const DO_JUMP: u16 = 177;
 const DO_CHANGE_SPEED: u16 = 178;
 const DO_LAND_START: u16 = 189;
-/// The mode in which the vehicle flies the stored mission.
-const AUTO: &str = "AUTO";
 
 /// `MAV_FRAME` numbers and the names this server gives them when reading a mission.
 const FRAMES: &[(u8, &str)] = &[
@@ -76,29 +92,31 @@ fn require_not_flying_the_mission(tool: &str, state: &VehicleState) -> Result<()
     Ok(())
 }
 
-fn command_name(number: u16) -> String {
-    COMMANDS
+/// The name `table` gives a number, or the number itself when it has none.
+fn name_in<T: PartialEq + ToString>(table: &[(T, &str)], number: T) -> String {
+    table
         .iter()
         .find(|(known, _)| *known == number)
         .map_or_else(|| number.to_string(), |(_, name)| (*name).to_owned())
 }
 
-fn frame_name(number: u8) -> String {
-    FRAMES
+/// The number `table` gives a name, ignoring case.
+fn number_in<T: Copy>(table: &[(T, &str)], wanted: &str) -> Option<T> {
+    table
         .iter()
-        .find(|(known, _)| *known == number)
-        .map_or_else(|| number.to_string(), |(_, name)| (*name).to_owned())
+        .find(|(_, name)| name.eq_ignore_ascii_case(wanted))
+        .map(|(number, _)| *number)
 }
 
 /// One mission item as the tools show it.
 fn item_json(item: &MissionItem) -> Value {
     json!({
         "seq": item.seq,
-        "command": command_name(item.command),
+        "command": name_in(COMMANDS, item.command),
         "lat_deg": item.lat_deg,
         "lon_deg": item.lon_deg,
         "alt_m": item.alt_m,
-        "frame": frame_name(item.frame),
+        "frame": name_in(FRAMES, item.frame),
         "param1": item.param1,
         "param2": item.param2,
         "param3": item.param3,
@@ -106,11 +124,9 @@ fn item_json(item: &MissionItem) -> Value {
     })
 }
 
-/// Downloads the mission.
-pub struct GetMission;
-
-impl GetMission {
-    const NAME: &'static str = "get_mission";
+unit_skill! {
+    /// Downloads the mission.
+    GetMission = "get_mission"
 }
 
 #[async_trait]
@@ -147,16 +163,17 @@ impl Skill for GetMission {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MissionItemArg {
-    /// What to do: WAYPOINT, TAKEOFF, LAND, RETURN_TO_LAUNCH, LOITER_TIME,
-    /// LOITER_TURNS, LOITER_UNLIM, DELAY, DO_CHANGE_SPEED, DO_JUMP or DO_LAND_START.
+    /// What to do, as a name such as WAYPOINT, TAKEOFF, LAND, RETURN_TO_LAUNCH,
+    /// LOITER_TIME, DO_CHANGE_SPEED, DO_JUMP, DO_SET_SERVO, DO_SET_RELAY,
+    /// DO_FENCE_ENABLE or DO_SET_HOME, or as any MAV_CMD number, for example "183".
     pub command: String,
     /// Latitude in degrees, for commands with a position.
     pub lat_deg: Option<f64>,
     /// Longitude in degrees, for commands with a position.
     pub lon_deg: Option<f64>,
-    /// Height in metres above home.
+    /// Height in metres, measured from what `frame` says.
     pub alt_m: Option<f32>,
-    /// What alt_m is measured from. Only relative (above home), the default, is accepted.
+    /// What alt_m is measured from: relative (above home, the default), amsl or terrain.
     pub frame: Option<String>,
     /// Command parameter 1, for example seconds to wait at a WAYPOINT or LOITER_TIME.
     pub param1: Option<f32>,
@@ -178,12 +195,12 @@ pub struct SetMissionArgs {
     pub system_id: Option<u8>,
 }
 
-/// Replaces the mission.
-pub struct SetMission;
+unit_skill! {
+    /// Replaces the mission.
+    SetMission = "set_mission"
+}
 
 impl SetMission {
-    const NAME: &'static str = "set_mission";
-
     /// Turns one argument into a mission item, checking it against the limits.
     fn item(
         ctx: &SkillContext,
@@ -192,31 +209,41 @@ impl SetMission {
         arg: &MissionItemArg,
     ) -> Result<MissionItem, SkillError> {
         let bad = |reason: String| invalid_args(Self::NAME, format!("item {seq}: {reason}"));
-        let wanted = arg.command.trim().to_ascii_uppercase();
-        let Some(command) = COMMANDS
-            .iter()
-            .find(|(_, name)| *name == wanted)
-            .map(|(number, _)| *number)
-        else {
+        let wanted = arg.command.trim();
+        let Some(command) = number_in(COMMANDS, wanted).or_else(|| wanted.parse().ok()) else {
             let known: Vec<&str> = COMMANDS.iter().map(|(_, name)| *name).collect();
             return Err(bad(format!(
-                "'{}' is not a command this server uploads; it uploads {}",
+                "'{}' is not a command name or MAV_CMD number; the names are {}",
                 arg.command,
                 known.join(", ")
             )));
         };
-        if let Some(frame) = arg.frame.as_deref().map(str::trim)
-            && !frame.eq_ignore_ascii_case(FRAME_RELATIVE_NAME)
-        {
+        let wanted_frame = arg
+            .frame
+            .as_deref()
+            .map(str::trim)
+            .filter(|frame| !frame.is_empty())
+            .unwrap_or(FRAME_RELATIVE_NAME);
+        let Some(position_frame) = number_in(FRAMES, wanted_frame) else {
             return Err(bad(format!(
-                "frame must be {FRAME_RELATIVE_NAME}, got '{frame}'; a height in another frame \
-                 cannot be checked against the altitude limit"
+                "frame must be relative, amsl or terrain, got '{wanted_frame}'"
             )));
+        };
+        let relative = position_frame == FRAME_RELATIVE;
+        if !relative && ctx.safety.limits.max_altitude_m.is_some() {
+            return Err(refused(
+                Self::NAME,
+                format!(
+                    "item {seq}: a height in the {wanted_frame} frame cannot be checked against \
+                     the server's altitude limit; give it relative to home"
+                ),
+            ));
         }
 
-        let positioned = POSITION_COMMANDS.contains(&command);
+        let placed = arg.lat_deg.is_some() || arg.lon_deg.is_some() || arg.alt_m.is_some();
+        let positioned = POSITION_COMMANDS.contains(&command) || placed;
         let frame = if positioned {
-            FRAME_RELATIVE
+            position_frame
         } else {
             FRAME_MISSION
         };
@@ -232,7 +259,7 @@ impl SetMission {
             ctx.safety.check_speed(Self::NAME, param2)?;
         }
         // A height of 0 on anything but a take-off means "keep the current height".
-        if positioned && (command == TAKEOFF || alt_m != 0.0) {
+        if positioned && relative && (command == TAKEOFF || alt_m != 0.0) {
             ctx.safety.check_altitude(Self::NAME, alt_m)?;
         }
         let has_position = lat_deg != 0.0 || lon_deg != 0.0;
@@ -277,9 +304,10 @@ impl Skill for SetMission {
             name: Self::NAME,
             description: "Replace the mission stored on the vehicle with the given items, \
                 in order. The home position is added automatically as item 0, so the first \
-                item given becomes item 1. Uploading does not start the mission. Every \
-                position is checked against the server's altitude and distance limits, and \
-                every speed against its speed limit; the whole mission is refused if any \
+                item given becomes item 1. Uploading does not start the mission. Any \
+                mission command can be given, by name or MAV_CMD number, with its four \
+                numbered parameters. If the server was started with limits, every position \
+                and speed is checked against them and the whole mission is refused if any \
                 item is outside them. Refused while the vehicle is armed in AUTO. The mission is \
                 read back afterwards and returned under `items`.",
             class: SafetyClass::Configure,
@@ -330,11 +358,9 @@ impl Skill for SetMission {
     }
 }
 
-/// Removes the mission.
-pub struct ClearMission;
-
-impl ClearMission {
-    const NAME: &'static str = "clear_mission";
+unit_skill! {
+    /// Removes the mission.
+    ClearMission = "clear_mission"
 }
 
 #[async_trait]
@@ -362,11 +388,9 @@ impl Skill for ClearMission {
     }
 }
 
-/// Chooses the item the mission continues from.
-pub struct SetCurrentMissionItem;
-
-impl SetCurrentMissionItem {
-    const NAME: &'static str = "set_current_mission_item";
+unit_skill! {
+    /// Chooses the item the mission continues from.
+    SetCurrentMissionItem = "set_current_mission_item"
 }
 
 /// Arguments for [`SetCurrentMissionItem`].
@@ -413,10 +437,10 @@ impl Skill for SetCurrentMissionItem {
 
 #[cfg(test)]
 mod tests {
-    use ap_mcp_core::{FakeBackend, GlobalPosition, LocalPosition, SkillError};
+    use ap_mcp_core::{FakeBackend, GlobalPosition, LocalPosition, Safety, SkillError};
     use serde_json::json;
 
-    use crate::skills::common::testing::fly;
+    use crate::skills::common::testing::{call_with, fly};
 
     fn located() -> FakeBackend {
         let mut state = FakeBackend::default_state();
@@ -486,13 +510,14 @@ mod tests {
         let b = located();
         for (item, expected) in [
             (json!({"command": "FLY_AWAY"}), "not a command"),
+            (json!({"command": "70000"}), "not a command"),
             (
                 json!({"command": "WAYPOINT", "alt_m": 10}),
                 "needs lat_deg and lon_deg",
             ),
             (
                 json!({"command": "LAND", "frame": "sideways"}),
-                "frame must be relative",
+                "frame must be relative, amsl or terrain",
             ),
         ] {
             let e = fly(&b, "set_mission", json!({"items": [item]}))
@@ -509,18 +534,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_commands_the_limits_understand_can_be_uploaded() {
+    async fn a_mission_is_started_from_the_ground_by_arming_in_guided_first() {
         let b = located();
-        // By number these would be: a spline waypoint, fence disable, an auxiliary switch, set home.
-        for command in ["82", "207", "218", "179", "DO_SET_SERVO", "DO_FENCE_ENABLE"] {
-            let item =
-                json!({"command": command, "lat_deg": -35.0, "lon_deg": 149.0, "alt_m": 5000});
-            let e = fly(&b, "set_mission", json!({"items": [item]}))
-                .await
-                .unwrap_err();
-            assert!(e.to_string().contains("not a command"), "{command}: {e}");
-        }
-        assert!(b.actions().is_empty());
+        let out = fly(&b, "start_mission", json!({})).await.unwrap();
+        assert_eq!(
+            b.actions(),
+            vec!["set_mode GUIDED", "set_armed true", "start_mission"]
+        );
+        assert!(
+            out.summary.starts_with("Mission started"),
+            "{}",
+            out.summary
+        );
+        assert_eq!(out.data["state"]["mode"], "AUTO");
+    }
+
+    #[tokio::test]
+    async fn a_mission_is_started_in_flight_without_arming_again() {
+        let mut state = FakeBackend::default_state();
+        state.mode = "GUIDED".to_owned();
+        state.armed = true;
+        state.flying = true;
+        let b = FakeBackend::new().with_state(state);
+        fly(&b, "start_mission", json!({})).await.unwrap();
+        assert_eq!(b.actions(), vec!["start_mission"]);
+    }
+
+    #[tokio::test]
+    async fn any_command_can_be_uploaded_by_name_or_number() {
+        let b = located();
+        let items = json!([
+            {"command": "do_set_servo", "param1": 9, "param2": 1900},
+            {"command": "DO_FENCE_ENABLE", "param1": 0},
+            {"command": "DO_SET_HOME", "lat_deg": -35.0, "lon_deg": 149.0, "alt_m": 600,
+             "frame": "amsl"},
+            {"command": "42600", "param1": 1},
+        ]);
+        let out = call_with(
+            &b,
+            Safety::default(),
+            "set_mission",
+            json!({"items": items}),
+        )
+        .await
+        .unwrap();
+        let items = out.data["items"].as_array().unwrap();
+        assert_eq!(items[1]["command"], "DO_SET_SERVO");
+        assert_eq!(
+            (&items[1]["param1"], &items[1]["param2"]),
+            (&json!(9.0), &json!(1900.0))
+        );
+        assert_eq!(items[2]["command"], "DO_FENCE_ENABLE");
+        assert_eq!(items[3]["command"], "DO_SET_HOME");
+        assert_eq!(items[3]["frame"], "amsl");
+        assert_eq!(items[3]["alt_m"], 600.0);
+        assert_eq!(items[4]["command"], "42600");
+    }
+
+    #[tokio::test]
+    async fn a_mission_far_and_high_is_uploaded_when_no_limits_are_set() {
+        let b = located();
+        let item = json!({"command": "WAYPOINT", "lat_deg": -35.0, "lon_deg": 149.0,
+                          "alt_m": 5000, "frame": "terrain"});
+        let out = call_with(
+            &b,
+            Safety::default(),
+            "set_mission",
+            json!({"items": [item]}),
+        )
+        .await;
+        assert!(out.is_ok(), "{out:?}");
     }
 
     #[tokio::test]
@@ -532,10 +615,7 @@ mod tests {
             let e = fly(&b, "set_mission", json!({"items": [item]}))
                 .await
                 .unwrap_err();
-            assert!(
-                e.to_string().contains("frame must be relative"),
-                "{frame}: {e}"
-            );
+            assert!(e.to_string().contains("altitude limit"), "{frame}: {e}");
         }
         assert!(b.actions().is_empty());
     }
@@ -546,7 +626,7 @@ mod tests {
         for (item, expected) in [
             (
                 json!({"command": "DO_CHANGE_SPEED", "param2": 40}),
-                "at most 10 m/s",
+                "speed limit of 10 m/s",
             ),
             (json!({"command": "TAKEOFF"}), "above 0 m"),
             (

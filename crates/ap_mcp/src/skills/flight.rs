@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::common::{
-    ALTITUDE_TOLERANCE_M, MAX_POSITION_AGE_S, SETTLE_WAIT, VehicleArgs, offset_m, outcome,
+    ALTITUDE_TOLERANCE_M, AUTO, MAX_POSITION_AGE_S, SETTLE_WAIT, VehicleArgs, offset_m, outcome,
     recent_position, refused, require_live, require_recent, wait_for_state,
 };
 
@@ -173,17 +173,12 @@ fn velocity_stop_reason(ctx: &SkillContext, state: &VehicleState) -> Option<Stri
     else {
         return Some("the vehicle's position stopped arriving".to_owned());
     };
-    if -local.down_m > limits.max_altitude_m {
-        return Some(format!(
-            "it passed the server's altitude limit of {} m",
-            limits.max_altitude_m
-        ));
+    if let Some(max) = limits.max_altitude_m.filter(|max| -local.down_m > *max) {
+        return Some(format!("it passed the server's altitude limit of {max} m"));
     }
-    if local.north_m.hypot(local.east_m) > limits.max_distance_m {
-        return Some(format!(
-            "it passed the server's distance limit of {} m",
-            limits.max_distance_m
-        ));
+    let from_start_m = local.north_m.hypot(local.east_m);
+    if let Some(max) = limits.max_distance_m.filter(|max| from_start_m > *max) {
+        return Some(format!("it passed the server's distance limit of {max} m"));
     }
     None
 }
@@ -210,11 +205,9 @@ async fn climb(
     outcome(tool, &headline, &state)
 }
 
-/// Arms the vehicle.
-pub struct Arm;
-
-impl Arm {
-    const NAME: &'static str = "arm";
+unit_skill! {
+    /// Arms the vehicle.
+    Arm = "arm"
 }
 
 #[async_trait]
@@ -240,11 +233,9 @@ impl Skill for Arm {
     }
 }
 
-/// Disarms the vehicle.
-pub struct Disarm;
-
-impl Disarm {
-    const NAME: &'static str = "disarm";
+unit_skill! {
+    /// Disarms the vehicle.
+    Disarm = "disarm"
 }
 
 #[async_trait]
@@ -254,8 +245,9 @@ impl Skill for Disarm {
     fn info(&self) -> SkillInfo {
         SkillInfo {
             name: Self::NAME,
-            description: "Disarm the vehicle's motors. Refused while the vehicle reports it \
-                is flying; land first. There is no forced disarm through this server.",
+            description: "Disarm the vehicle's motors. The vehicle decides: it refuses \
+                while it believes it is flying, and the reason it gave is returned. The \
+                disarm is never forced.",
             class: SafetyClass::Actuate,
             capability: Capability::Command,
         }
@@ -264,16 +256,121 @@ impl Skill for Disarm {
     async fn run(&self, ctx: &SkillContext, args: VehicleArgs) -> Result<SkillOutput, SkillError> {
         let before = ctx.backend.state(args.system_id).await?;
         require_live(Self::NAME, &before)?;
-        if before.flying {
-            return Err(refused(
-                Self::NAME,
-                "the vehicle reports it is flying; land it first",
-            ));
-        }
         ctx.backend.set_armed(args.system_id, false).await?;
         let (state, disarmed) =
             wait_for_state(ctx, args.system_id, settle_wait(ctx), |s| !s.armed).await?;
         let headline = confirmed(disarmed, "Disarmed", "Disarming", "being disarmed");
+        outcome(Self::NAME, &headline, &state)
+    }
+}
+
+/// Arms or disarms past the vehicle's checks and reports what it then says.
+async fn force(
+    ctx: &SkillContext,
+    tool: &str,
+    vehicle: VehicleSelector,
+    armed: bool,
+) -> Result<SkillOutput, SkillError> {
+    ctx.backend.force_armed(vehicle, armed).await?;
+    let (state, reported) =
+        wait_for_state(ctx, vehicle, settle_wait(ctx), |s| s.armed == armed).await?;
+    let (done, asked, awaited) = if armed {
+        ("Armed by force", "Forced arming", "being armed")
+    } else {
+        ("Disarmed by force", "Forced disarming", "being disarmed")
+    };
+    let headline = confirmed(reported, done, asked, awaited);
+    outcome(tool, &headline, &state)
+}
+
+unit_skill! {
+    /// Arms the vehicle past its pre-arm checks.
+    ForceArm = "force_arm"
+}
+
+#[async_trait]
+impl Skill for ForceArm {
+    type Args = VehicleArgs;
+
+    fn info(&self) -> SkillInfo {
+        SkillInfo {
+            name: Self::NAME,
+            description: "Arm the vehicle's motors even when its pre-arm checks fail. The checks exist \
+                to stop an unsafe take-off, so use this only when the user has asked for a \
+                forced arm in so many words; otherwise use arm.",
+            class: SafetyClass::Actuate,
+            capability: Capability::Command,
+        }
+    }
+
+    async fn run(&self, ctx: &SkillContext, args: VehicleArgs) -> Result<SkillOutput, SkillError> {
+        force(ctx, Self::NAME, args.system_id, true).await
+    }
+}
+
+unit_skill! {
+    /// Stops the motors at once, even in flight.
+    ForceDisarm = "force_disarm"
+}
+
+#[async_trait]
+impl Skill for ForceDisarm {
+    type Args = VehicleArgs;
+
+    fn info(&self) -> SkillInfo {
+        SkillInfo {
+            name: Self::NAME,
+            description: "Stop the vehicle's motors at once, even in flight: a flying vehicle falls. \
+                This is an emergency motor stop. Use it only when the user has asked for a \
+                forced disarm or motor stop in so many words; to end a flight normally use \
+                land or return_to_launch.",
+            class: SafetyClass::Actuate,
+            capability: Capability::Command,
+        }
+    }
+
+    async fn run(&self, ctx: &SkillContext, args: VehicleArgs) -> Result<SkillOutput, SkillError> {
+        force(ctx, Self::NAME, args.system_id, false).await
+    }
+}
+
+unit_skill! {
+    /// Starts the stored mission.
+    StartMission = "start_mission"
+}
+
+#[async_trait]
+impl Skill for StartMission {
+    type Args = VehicleArgs;
+
+    fn info(&self) -> SkillInfo {
+        SkillInfo {
+            name: Self::NAME,
+            description: "Start the mission stored on a Copter, from the ground or in flight. On the \
+                ground it switches to GUIDED and arms first; the vehicle's pre-arm checks \
+                apply. The vehicle then switches to AUTO and flies the mission, taking off \
+                if the mission begins with a take-off. Returns once the mission is running, \
+                not when it ends: use wait_until to follow it. Upload a mission with \
+                set_mission first.",
+            class: SafetyClass::Actuate,
+            capability: Capability::Command,
+        }
+    }
+
+    async fn run(&self, ctx: &SkillContext, args: VehicleArgs) -> Result<SkillOutput, SkillError> {
+        let state = ctx.backend.state(args.system_id).await?;
+        require_copter(Self::NAME, &state)?;
+        require_live(Self::NAME, &state)?;
+        if !state.armed {
+            if state.mode != GUIDED {
+                change_mode(ctx, args.system_id, GUIDED).await?;
+            }
+            arm(ctx, args.system_id).await?;
+        }
+        ctx.backend.start_mission(args.system_id).await?;
+        let (state, running) =
+            wait_for_state(ctx, args.system_id, settle_wait(ctx), |s| s.mode == AUTO).await?;
+        let headline = confirmed(running, "Mission started", "Starting the mission", AUTO);
         outcome(Self::NAME, &headline, &state)
     }
 }
@@ -288,11 +385,9 @@ pub struct TakeoffArgs {
     pub system_id: Option<u8>,
 }
 
-/// Takes off, for a vehicle that is already armed in GUIDED.
-pub struct Takeoff;
-
-impl Takeoff {
-    const NAME: &'static str = "takeoff";
+unit_skill! {
+    /// Takes off, for a vehicle that is already armed in GUIDED.
+    Takeoff = "takeoff"
 }
 
 #[async_trait]
@@ -319,11 +414,9 @@ impl Skill for Takeoff {
     }
 }
 
-/// Switches to GUIDED, arms and takes off.
-pub struct ArmAndTakeoff;
-
-impl ArmAndTakeoff {
-    const NAME: &'static str = "arm_and_takeoff";
+unit_skill! {
+    /// Switches to GUIDED, arms and takes off.
+    ArmAndTakeoff = "arm_and_takeoff"
 }
 
 #[async_trait]
@@ -361,11 +454,9 @@ impl Skill for ArmAndTakeoff {
     }
 }
 
-/// Changes flight mode.
-pub struct SetMode;
-
-impl SetMode {
-    const NAME: &'static str = "set_mode";
+unit_skill! {
+    /// Changes flight mode.
+    SetMode = "set_mode"
 }
 
 /// Arguments for [`SetMode`].
@@ -385,11 +476,11 @@ impl Skill for SetMode {
     fn info(&self) -> SkillInfo {
         SkillInfo {
             name: Self::NAME,
-            description: "Change the vehicle's flight mode. Only modes the autopilot flies \
-                by itself can be selected: on a Copter GUIDED, LOITER, BRAKE, LAND, RTL and \
-                SMART_RTL. Pilot-flown modes such as STABILIZE and ALT_HOLD are refused, \
-                because the server has no sticks. AUTO, which runs the stored mission, is \
-                refused unless the server was started with --allow-auto-mode.",
+            description: "Change the vehicle's flight mode, by name, to any mode the vehicle \
+                has: for example GUIDED, LOITER, BRAKE, LAND, RTL or AUTO on a Copter. AUTO \
+                runs the stored mission. Pilot-flown modes such as STABILIZE and ALT_HOLD \
+                hand control to the pilot's sticks, so only select one when a pilot is \
+                ready to fly.",
             class: SafetyClass::Actuate,
             capability: Capability::Command,
         }
@@ -406,11 +497,9 @@ impl Skill for SetMode {
     }
 }
 
-/// Flies to a latitude and longitude.
-pub struct Goto;
-
-impl Goto {
-    const NAME: &'static str = "goto";
+unit_skill! {
+    /// Flies to a latitude and longitude.
+    Goto = "goto"
 }
 
 /// Arguments for [`Goto`].
@@ -494,11 +583,9 @@ impl Skill for Goto {
     }
 }
 
-/// Moves by an offset from where the vehicle is.
-pub struct MoveRelative;
-
-impl MoveRelative {
-    const NAME: &'static str = "move_relative";
+unit_skill! {
+    /// Moves by an offset from where the vehicle is.
+    MoveRelative = "move_relative"
 }
 
 /// Arguments for [`MoveRelative`].
@@ -582,11 +669,9 @@ impl Skill for MoveRelative {
     }
 }
 
-/// Flies at a velocity for a time, then stops.
-pub struct MoveVelocity;
-
-impl MoveVelocity {
-    const NAME: &'static str = "move_velocity";
+unit_skill! {
+    /// Flies at a velocity for a time, then stops.
+    MoveVelocity = "move_velocity"
 }
 
 /// Arguments for [`MoveVelocity`].
@@ -614,11 +699,12 @@ impl Skill for MoveVelocity {
             name: Self::NAME,
             description: "Fly a Copter at a velocity along its own axes (forward, right, up, \
                 in metres per second) for a number of seconds, then stop and hover. The \
-                Copter must be armed and in GUIDED. Returns when the time is up. Refused \
-                when the speed is over the server's speed limit, or when flying that long \
-                would end outside its altitude or distance limits. The position is watched \
-                throughout, and the flight is stopped early if a limit is passed, the mode \
-                changes or the vehicle stops being heard. If the server itself stops, the \
+                Copter must be armed and in GUIDED. Returns when the time is up. If the \
+                server was started with limits, it is refused when the speed is over the \
+                speed limit or when flying that long would end outside the altitude or \
+                distance limit. The position is watched throughout, and the flight is \
+                stopped early if a limit is passed, the mode changes or the vehicle stops \
+                being heard. If the server itself stops, the \
                 Copter halts within about three seconds.",
             class: SafetyClass::Actuate,
             capability: Capability::Command,
@@ -693,11 +779,9 @@ impl Skill for MoveVelocity {
     }
 }
 
-/// Turns the vehicle.
-pub struct SetYaw;
-
-impl SetYaw {
-    const NAME: &'static str = "set_yaw";
+unit_skill! {
+    /// Turns the vehicle.
+    SetYaw = "set_yaw"
 }
 
 /// Arguments for [`SetYaw`].
@@ -756,11 +840,9 @@ impl Skill for SetYaw {
     }
 }
 
-/// Sets the speed used for movement.
-pub struct SetSpeed;
-
-impl SetSpeed {
-    const NAME: &'static str = "set_speed";
+unit_skill! {
+    /// Sets the speed used for movement.
+    SetSpeed = "set_speed"
 }
 
 /// Arguments for [`SetSpeed`].
@@ -833,11 +915,9 @@ async fn deescalate(
     outcome(tool, &headline, &state)
 }
 
-/// Lands where the vehicle is.
-pub struct Land;
-
-impl Land {
-    const NAME: &'static str = "land";
+unit_skill! {
+    /// Lands where the vehicle is.
+    Land = "land"
 }
 
 #[async_trait]
@@ -861,11 +941,9 @@ impl Skill for Land {
     }
 }
 
-/// Returns to the launch point.
-pub struct ReturnToLaunch;
-
-impl ReturnToLaunch {
-    const NAME: &'static str = "return_to_launch";
+unit_skill! {
+    /// Returns to the launch point.
+    ReturnToLaunch = "return_to_launch"
 }
 
 #[async_trait]
@@ -896,11 +974,9 @@ impl Skill for ReturnToLaunch {
     }
 }
 
-/// Stops where the vehicle is.
-pub struct Hold;
-
-impl Hold {
-    const NAME: &'static str = "hold";
+unit_skill! {
+    /// Stops where the vehicle is.
+    Hold = "hold"
 }
 
 #[async_trait]
@@ -1005,7 +1081,7 @@ mod tests {
         let b = FakeBackend::new();
         let safety = Safety {
             limits: Limits {
-                max_altitude_m: 100.0,
+                max_altitude_m: Some(100.0),
                 ..Limits::default()
             },
             ..flight()
@@ -1032,25 +1108,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_real_vehicle_is_not_flown_without_the_second_switch() {
+    async fn a_real_vehicle_is_not_flown_when_kept_to_simulators() {
         let b = FakeBackend::new().real_vehicle();
         let text = refusal(fly(&b, "arm", json!({})).await);
-        assert!(text.contains("--allow-real-vehicle"), "{text}");
+        assert!(text.contains("--simulators-only"), "{text}");
         assert!(b.actions().is_empty());
     }
 
     #[tokio::test]
-    async fn disarming_in_flight_is_refused() {
+    async fn nothing_is_held_back_unless_the_server_was_started_with_a_restriction() {
+        let b = FakeBackend::new().real_vehicle();
+        let free = Safety::default();
+        let args = json!({"altitude_m": 500});
+        let out = call_with(&b, free, "arm_and_takeoff", args).await;
+        assert!(out.is_ok(), "{out:?}");
+        for mode in ["STABILIZE", "AUTO"] {
+            let out = call_with(&b, free, "set_mode", json!({"mode": mode})).await;
+            assert!(out.is_ok(), "{mode}: {out:?}");
+        }
+        let out = call_with(&b, free, "set_speed", json!({"speed_m_s": 40})).await;
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn forcing_is_its_own_tool_and_is_passed_on_as_forced() {
         let b = hovering();
-        let text = refusal(fly(&b, "disarm", json!({})).await);
-        assert!(text.contains("flying"), "{text}");
-        assert!(b.actions().is_empty());
+        let out = fly(&b, "force_disarm", json!({})).await.unwrap();
+        assert!(
+            out.summary.starts_with("Disarmed by force"),
+            "{}",
+            out.summary
+        );
+        let out = fly(&b, "force_arm", json!({})).await.unwrap();
+        assert!(out.summary.starts_with("Armed by force"), "{}", out.summary);
+        assert_eq!(b.actions(), vec!["force_armed false", "force_armed true"]);
+        let e = read_only(&b, "force_disarm", json!({})).await;
+        assert!(matches!(e, Err(SkillError::NotInProfile(..))));
     }
 
     #[tokio::test]
-    async fn pilot_flown_modes_and_auto_are_refused() {
+    async fn disarming_in_flight_is_left_to_the_vehicle_to_refuse() {
+        let b = hovering();
+        fly(&b, "disarm", json!({})).await.unwrap();
+        assert_eq!(b.actions(), vec!["set_armed false"]);
+    }
+
+    #[tokio::test]
+    async fn pilot_flown_modes_are_refused_when_only_autonomous_modes_are_allowed() {
         let b = FakeBackend::new();
-        for mode in ["STABILIZE", "ALT_HOLD", "AUTO"] {
+        for mode in ["STABILIZE", "ALT_HOLD"] {
             refusal(fly(&b, "set_mode", json!({"mode": mode})).await);
         }
         let out = fly(&b, "set_mode", json!({"mode": "loiter"}))
@@ -1274,7 +1380,7 @@ mod tests {
         let b = hovering();
         let refuse = |args| async { refusal(fly(&b, "move_velocity", args).await) };
         let text = refuse(json!({"forward_m_s": 11, "duration_s": 1})).await;
-        assert!(text.contains("at most 10 m/s"), "{text}");
+        assert!(text.contains("speed limit of 10 m/s"), "{text}");
         let text = refuse(json!({"duration_s": 1})).await;
         assert!(text.contains("above 0"), "{text}");
         // Facing east, 10 m/s for 25 s ends 250 m east of the start point.

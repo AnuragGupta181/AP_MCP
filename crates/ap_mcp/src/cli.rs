@@ -11,43 +11,50 @@ use clap::{Parser, ValueEnum};
 
 use crate::param_docs::DocSource;
 
-const DEFAULT_MAX_ALTITUDE_M: f32 = Limits::DEFAULT.max_altitude_m;
-const DEFAULT_MAX_DISTANCE_M: f32 = Limits::DEFAULT.max_distance_m;
-const DEFAULT_MAX_SPEED_M_S: f32 = Limits::DEFAULT.max_speed_m_s;
 const DEFAULT_MOTION_WAIT_S: f32 = 30.0;
 
 /// Arguments accepted by the `ap_mcp` binary.
 #[derive(Debug, Parser)]
 #[command(name = "ap_mcp", version, about = "ArduPilot MCP server")]
 pub struct Cli {
-    /// MAVLink address, e.g. udpin:0.0.0.0:14550, tcpout:127.0.0.1:5760, serial:/dev/ttyACM0:115200
-    #[arg(long, default_value = "udpin:0.0.0.0:14550", value_parser = parse_connection)]
+    /// MAVLink address, e.g. udpin:0.0.0.0:14550, tcpout:127.0.0.1:5762, serial:COM5:115200
+    #[arg(
+        long,
+        env = "AP_MCP_CONNECTION",
+        default_value = "udpin:0.0.0.0:14550",
+        value_parser = parse_connection
+    )]
     pub connection: String,
 
-    /// Tool set to expose: `readonly` only reads; `flight` can also arm, fly and configure.
-    #[arg(long, value_enum, default_value = "readonly")]
+    /// Tool set to expose: `flight` can arm, fly and configure; `readonly` only reads.
+    #[arg(long, value_enum, default_value = "flight")]
     pub profile: ProfileArg,
 
-    /// Let the flight profile command real hardware. Without this, tools that
-    /// change the vehicle only work on a simulator.
+    /// Restriction: tools that change the vehicle only work on a simulator.
     #[arg(long)]
-    pub allow_real_vehicle: bool,
+    pub simulators_only: bool,
 
-    /// Let set_mode select AUTO, which runs the mission stored on the vehicle.
+    /// Restriction: set_mode selects only modes the autopilot flies by itself.
     #[arg(long)]
-    pub allow_auto_mode: bool,
+    pub autonomous_modes_only: bool,
 
-    /// Greatest height above home a tool may ask for, in metres.
-    #[arg(long, default_value_t = DEFAULT_MAX_ALTITUDE_M, value_parser = parse_positive)]
-    pub max_altitude_m: f32,
+    /// Restriction: fence, failsafe, arming-check, avoidance and system-ID
+    /// parameters cannot be changed.
+    #[arg(long)]
+    pub protect_parameters: bool,
 
-    /// Greatest distance from the start point a tool may ask for, in metres.
-    #[arg(long, default_value_t = DEFAULT_MAX_DISTANCE_M, value_parser = parse_positive)]
-    pub max_distance_m: f32,
+    /// Restriction: greatest height above home a tool may ask for, in metres. No limit unless set.
+    #[arg(long, value_parser = parse_positive)]
+    pub max_altitude_m: Option<f32>,
 
-    /// Greatest speed a tool may ask for, in metres per second.
-    #[arg(long, default_value_t = DEFAULT_MAX_SPEED_M_S, value_parser = parse_positive)]
-    pub max_speed_m_s: f32,
+    /// Restriction: greatest distance from the start point a tool may ask for, in metres.
+    /// No limit unless set.
+    #[arg(long, value_parser = parse_positive)]
+    pub max_distance_m: Option<f32>,
+
+    /// Restriction: greatest speed a tool may ask for, in metres per second. No limit unless set.
+    #[arg(long, value_parser = parse_positive)]
+    pub max_speed_m_s: Option<f32>,
 
     /// How long a movement tool waits for the vehicle to arrive before
     /// returning what has happened so far, in seconds.
@@ -87,8 +94,9 @@ impl Cli {
     pub fn safety(&self) -> Safety {
         Safety {
             profile: self.profile.into(),
-            allow_real_vehicle: self.allow_real_vehicle,
-            allow_auto_mode: self.allow_auto_mode,
+            simulators_only: self.simulators_only,
+            autonomous_modes_only: self.autonomous_modes_only,
+            protect_parameters: self.protect_parameters,
             limits: Limits {
                 max_altitude_m: self.max_altitude_m,
                 max_distance_m: self.max_distance_m,
@@ -106,7 +114,7 @@ impl Cli {
             options.source_system = id;
         }
         options.telemetry_hz = self.telemetry_hz;
-        options.simulators_only = !self.allow_real_vehicle;
+        options.simulators_only = self.simulators_only;
         Ok(options)
     }
 
@@ -189,37 +197,57 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_readonly_on_the_standard_udp_port() {
+    fn defaults_are_full_access_on_the_standard_udp_port() {
         let c = parse(&[]).unwrap();
         assert_eq!(c.connection, "udpin:0.0.0.0:14550");
         assert_eq!(c.safety(), Safety::default());
+        assert_eq!(c.safety().profile, Profile::Flight);
+        assert_eq!(c.safety().limits, Limits::default());
         let options = c.mavlink_options().unwrap();
         assert_eq!(
             (options.source_system, options.source_component),
             (250, 191)
         );
-        assert!(options.simulators_only);
+        assert!(!options.simulators_only);
         assert_eq!(c.doc_source(), DocSource::Download);
         assert_eq!(c.motion_wait(), Duration::from_secs(30));
     }
 
     #[test]
-    fn the_flight_profile_and_its_limits_can_be_chosen() {
+    fn each_restriction_is_switched_on_by_its_own_flag() {
         let c = parse(&[
             "--profile",
-            "flight",
+            "readonly",
             "--max-altitude-m",
             "50",
-            "--allow-auto-mode",
+            "--autonomous-modes-only",
+            "--protect-parameters",
         ]);
         let safety = c.unwrap().safety();
-        assert_eq!(safety.profile, Profile::Flight);
-        assert!(!safety.allow_real_vehicle && safety.allow_auto_mode);
-        let real = parse(&["--profile", "flight", "--allow-real-vehicle"]).unwrap();
-        assert!(real.safety().allow_real_vehicle);
-        assert!(!real.mavlink_options().unwrap().simulators_only);
-        assert_eq!(safety.limits.max_altitude_m, 50.0);
-        assert_eq!(safety.limits.max_distance_m, 200.0);
+        assert_eq!(safety.profile, Profile::Readonly);
+        assert!(safety.autonomous_modes_only && safety.protect_parameters);
+        assert!(!safety.simulators_only);
+        assert_eq!(safety.limits.max_altitude_m, Some(50.0));
+        assert_eq!(safety.limits.max_distance_m, None);
+        assert_eq!(safety.limits.max_speed_m_s, None);
+
+        let simulated = parse(&["--simulators-only"]).unwrap();
+        assert!(simulated.safety().simulators_only);
+        assert!(simulated.mavlink_options().unwrap().simulators_only);
+    }
+
+    #[test]
+    fn the_connection_can_also_come_from_the_environment() {
+        use clap::CommandFactory;
+        let command = Cli::command();
+        let connection = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "connection")
+            .unwrap();
+        assert_eq!(
+            connection.get_env().and_then(|name| name.to_str()),
+            Some("AP_MCP_CONNECTION")
+        );
     }
 
     #[test]

@@ -1,16 +1,18 @@
 //! Skills that read from the vehicle.
 
+use std::sync::Arc;
+
 use ap_mcp_core::{
-    BackendError, Capability, SafetyClass, Skill, SkillContext, SkillError, SkillInfo, SkillOutput,
-    StatusMessage,
+    Capability, SafetyClass, Skill, SkillContext, SkillError, SkillInfo, SkillOutput, StatusMessage,
 };
-use ap_mcp_mavlink::MAX_PARAM_NAME_LEN;
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::common::{VehicleArgs, invalid_args, result_limit, state_summary, to_data};
+use super::common::{VehicleArgs, result_limit, state_summary, tidy_name, to_data};
+use super::params::read_parameter;
+use crate::param_docs::ParamDocs;
 
 const DEFAULT_STATUS_LIMIT: u32 = 10;
 const MAX_STATUS_LIMIT: u32 = 50;
@@ -27,11 +29,9 @@ const SEVERITY_NAMES: [&str; 8] = [
     "debug",
 ];
 
-/// Reads the vehicle's current state.
-pub struct GetVehicleState;
-
-impl GetVehicleState {
-    const NAME: &'static str = "get_vehicle_state";
+unit_skill! {
+    /// Reads the vehicle's current state.
+    GetVehicleState = "get_vehicle_state"
 }
 
 #[async_trait]
@@ -62,11 +62,9 @@ impl Skill for GetVehicleState {
     }
 }
 
-/// Reads recent text messages from the vehicle.
-pub struct GetStatusMessages;
-
-impl GetStatusMessages {
-    const NAME: &'static str = "get_status_messages";
+unit_skill! {
+    /// Reads recent text messages from the vehicle.
+    GetStatusMessages = "get_status_messages"
 }
 
 /// Arguments for [`GetStatusMessages`].
@@ -134,7 +132,10 @@ fn status_summary(messages: &[StatusMessage]) -> String {
 }
 
 /// Reads one parameter.
-pub struct GetParameter;
+pub struct GetParameter {
+    /// The documentation used to explain a parameter the vehicle does not have.
+    pub docs: Arc<ParamDocs>,
+}
 
 impl GetParameter {
     const NAME: &'static str = "get_parameter";
@@ -159,8 +160,9 @@ impl Skill for GetParameter {
             name: Self::NAME,
             description: "Read one parameter from the vehicle by its full ArduPilot name. \
                 Names are upper-case and at most 16 characters, and differ between ArduPilot \
-                versions; a name the vehicle does not have times out. The value is returned as a \
-                number in the parameter's own units.",
+                versions; for a name the vehicle does not have, the answer lists the similar \
+                names it does have. The value is returned as a number in the parameter's own \
+                units.",
             class: SafetyClass::Read,
             capability: Capability::ParamRead,
         }
@@ -171,37 +173,12 @@ impl Skill for GetParameter {
         ctx: &SkillContext,
         args: GetParameterArgs,
     ) -> Result<SkillOutput, SkillError> {
-        let name = args.name.trim().to_ascii_uppercase();
-        if name.is_empty() || name.len() > MAX_PARAM_NAME_LEN {
-            return Err(invalid_args(
-                Self::NAME,
-                format!("name must be 1 to {MAX_PARAM_NAME_LEN} characters, got '{name}'"),
-            ));
-        }
-        let value = ctx
-            .backend
-            .get_parameter(args.system_id, &name)
-            .await
-            .map_err(hint_parameter_may_not_exist)?;
+        let name = tidy_name(Self::NAME, &args.name)?;
+        let value = read_parameter(ctx, &self.docs, Self::NAME, args.system_id, &name).await?;
         Ok(SkillOutput {
             summary: format!("{name} = {value}"),
             data: json!({ "name": name, "value": value }),
         })
-    }
-}
-
-/// A vehicle stays silent about a parameter it does not have, so a timeout
-/// most often means a misspelt name or one from another ArduPilot version.
-pub(crate) fn hint_parameter_may_not_exist(error: BackendError) -> BackendError {
-    match error {
-        BackendError::Timeout { what, after_s } => BackendError::Timeout {
-            what: format!(
-                "{what} (it may not exist on this vehicle; names differ between ArduPilot \
-                 versions)"
-            ),
-            after_s,
-        },
-        other => other,
     }
 }
 
@@ -312,11 +289,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_parameter_that_never_answers_hints_it_may_not_exist() {
+    async fn a_parameter_the_vehicle_does_not_have_is_said_to_be_missing() {
         let e = call(FakeBackend::new(), "get_parameter", json!({"name": "NOPE"})).await;
         let text = e.unwrap_err().to_string();
-        assert!(text.contains("NOPE"));
-        assert!(text.contains("may not exist"));
+        assert!(
+            text.contains("NOPE is not a parameter of this vehicle"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

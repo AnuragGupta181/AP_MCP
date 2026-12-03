@@ -2,5 +2,6 @@
 
 pub mod cli;
 pub mod param_docs;
+pub mod prompts;
 pub mod server;
 pub mod skills;

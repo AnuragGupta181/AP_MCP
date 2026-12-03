@@ -24,11 +24,9 @@ const DEFAULT_WAIT_S: f32 = 30.0;
 /// Longer waits would outlast the time most MCP hosts allow one call.
 const MAX_WAIT_S: f32 = 120.0;
 
-/// Reports whether the vehicle is fit to fly.
-pub struct GetHealthSummary;
-
-impl GetHealthSummary {
-    const NAME: &'static str = "get_health_summary";
+unit_skill! {
+    /// Reports whether the vehicle is fit to fly.
+    GetHealthSummary = "get_health_summary"
 }
 
 #[async_trait]
@@ -112,11 +110,9 @@ fn problems(state: &VehicleState) -> Vec<String> {
     problems
 }
 
-/// Waits for the vehicle to reach a state.
-pub struct WaitUntil;
-
-impl WaitUntil {
-    const NAME: &'static str = "wait_until";
+unit_skill! {
+    /// Waits for the vehicle to reach a state.
+    WaitUntil = "wait_until"
 }
 
 /// Arguments for [`WaitUntil`].

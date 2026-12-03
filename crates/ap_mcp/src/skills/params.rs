@@ -1,42 +1,98 @@
 //! Skills that list, look up and change parameters.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ap_mcp_core::{
-    Capability, SafetyClass, Skill, SkillContext, SkillError, SkillInfo, SkillOutput, VehicleKind,
+    BackendError, Capability, SafetyClass, Skill, SkillContext, SkillError, SkillInfo, SkillOutput,
+    VehicleKind, VehicleSelector,
 };
-use ap_mcp_mavlink::MAX_PARAM_NAME_LEN;
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::common::{invalid_args, refused, result_limit, to_data};
-use super::info::hint_parameter_may_not_exist;
-use crate::param_docs::ParamDocs;
+use super::common::{invalid_args, refused, result_limit, tidy_name, to_data};
+use crate::param_docs::{ParamDoc, ParamDocs};
 
 const DEFAULT_LIST_LIMIT: u32 = 100;
 const MAX_LIST_LIMIT: u32 = 2000;
 const DEFAULT_SEARCH_LIMIT: u32 = 10;
 const MAX_SEARCH_LIMIT: u32 = 50;
+/// How many similar names a parameter the vehicle does not have is answered with.
+const MAX_SIMILAR_NAMES: usize = 12;
 
-/// Tidies a parameter name the way the vehicle spells it.
-fn tidy_name(tool: &str, name: &str) -> Result<String, SkillError> {
-    let name = name.trim().to_ascii_uppercase();
-    if name.is_empty() || name.len() > MAX_PARAM_NAME_LEN {
-        return Err(invalid_args(
-            tool,
-            format!("name must be 1 to {MAX_PARAM_NAME_LEN} characters, got '{name}'"),
-        ));
+/// Reads one parameter, explaining a name the vehicle does not have.
+pub(crate) async fn read_parameter(
+    ctx: &SkillContext,
+    docs: &ParamDocs,
+    tool: &str,
+    vehicle: VehicleSelector,
+    name: &str,
+) -> Result<f32, SkillError> {
+    match ctx.backend.get_parameter(vehicle, name).await {
+        Ok(value) => Ok(value),
+        Err(error) => Err(explain_missing(ctx, docs, tool, vehicle, name, error).await),
     }
-    Ok(name)
 }
 
-/// Lists the vehicle's parameters.
-pub struct ListParameters;
+/// Explains a parameter the vehicle did not answer for. A vehicle stays silent
+/// about a name it does not have, so its own list settles whether that is why.
+async fn explain_missing(
+    ctx: &SkillContext,
+    docs: &ParamDocs,
+    tool: &str,
+    vehicle: VehicleSelector,
+    name: &str,
+    error: BackendError,
+) -> SkillError {
+    if !matches!(error, BackendError::Timeout { .. }) {
+        return error.into();
+    }
+    let (Ok(state), Ok(known)) = (
+        ctx.backend.state(vehicle).await,
+        ctx.backend.list_parameters(vehicle).await,
+    ) else {
+        return error.into();
+    };
+    if known.iter().any(|parameter| parameter.name == name) {
+        return error.into();
+    }
 
-impl ListParameters {
-    const NAME: &'static str = "list_parameters";
+    let mut reason = format!("{name} is not a parameter of this vehicle");
+    if let Some(firmware) = &state.firmware {
+        reason.push_str(&format!(", a {:?} running {firmware}", state.kind));
+    }
+    reason.push('.');
+    let elsewhere = docs.releases_documenting(state.kind, name).await;
+    if !elsewhere.is_empty() {
+        reason.push_str(&format!(
+            " It is documented for ArduPilot {}, so it has probably been renamed or removed.",
+            elsewhere.join(", ")
+        ));
+    }
+    // Parameters of one subsystem share the name up to the first underscore.
+    let family = name.split_inclusive('_').next().unwrap_or(name);
+    let similar: Vec<&str> = known
+        .iter()
+        .map(|parameter| parameter.name.as_str())
+        .filter(|known| known.starts_with(family))
+        .take(MAX_SIMILAR_NAMES)
+        .collect();
+    if similar.is_empty() {
+        reason.push_str(" Use search_parameters to find the one you need.");
+    } else {
+        reason.push_str(&format!(
+            " Parameters it does have starting with {family}: {}.",
+            similar.join(", ")
+        ));
+    }
+    refused(tool, reason)
+}
+
+unit_skill! {
+    /// Lists the vehicle's parameters.
+    ListParameters = "list_parameters"
 }
 
 /// Arguments for [`ListParameters`].
@@ -105,6 +161,20 @@ pub struct SearchParameters {
 
 impl SearchParameters {
     const NAME: &'static str = "search_parameters";
+
+    /// The kind of vehicle a `firmware` argument names.
+    fn firmware_kind(firmware: &str) -> Result<VehicleKind, SkillError> {
+        match firmware.trim().to_ascii_lowercase().as_str() {
+            "copter" => Ok(VehicleKind::Copter),
+            "plane" => Ok(VehicleKind::Plane),
+            "rover" => Ok(VehicleKind::Rover),
+            "sub" => Ok(VehicleKind::Sub),
+            other => Err(invalid_args(
+                Self::NAME,
+                format!("firmware must be copter, plane, rover or sub, got '{other}'"),
+            )),
+        }
+    }
 }
 
 /// Arguments for [`SearchParameters`].
@@ -133,9 +203,9 @@ impl Skill for SearchParameters {
             description: "Search ArduPilot's parameter documentation by words, to find the \
                 parameter that controls something. Each result under `results` has the \
                 name, a title, a description, units, the documented range, and the meaning \
-                of each value or bit. The documentation is for the latest ArduPilot release \
-                and may differ from the vehicle's firmware, so confirm a name with \
-                get_parameter before relying on it.",
+                of each value or bit. A vehicle on a stable release is searched in that \
+                release's documentation, and any other in the latest; `documentation` says \
+                which. `on_vehicle` says whether the connected vehicle has the parameter.",
             class: SafetyClass::Read,
             capability: Capability::ParamRead,
         }
@@ -152,37 +222,56 @@ impl Skill for SearchParameters {
             DEFAULT_SEARCH_LIMIT,
             MAX_SEARCH_LIMIT,
         )?;
-        let kind = match args.firmware.as_deref().map(str::trim) {
-            Some(firmware) => match firmware.to_ascii_lowercase().as_str() {
-                "copter" => VehicleKind::Copter,
-                "plane" => VehicleKind::Plane,
-                "rover" => VehicleKind::Rover,
-                "sub" => VehicleKind::Sub,
-                other => {
-                    return Err(invalid_args(
-                        Self::NAME,
-                        format!("firmware must be copter, plane, rover or sub, got '{other}'"),
-                    ));
-                }
-            },
-            None => ctx.backend.state(args.system_id).await?.kind,
+        // With a firmware named there is no vehicle to match a release or a list to.
+        let (kind, firmware, on_vehicle) = match args.firmware.as_deref() {
+            Some(firmware) => (Self::firmware_kind(firmware)?, None, None),
+            None => {
+                let state = ctx.backend.state(args.system_id).await?;
+                let known = ctx.backend.list_parameters(args.system_id).await.ok();
+                let names: Option<BTreeSet<String>> =
+                    known.map(|all| all.into_iter().map(|parameter| parameter.name).collect());
+                (state.kind, state.firmware, names)
+            }
         };
         let docs = self
             .docs
-            .for_kind(kind)
+            .for_vehicle(kind, firmware.as_ref())
             .await
             .map_err(|reason| refused(Self::NAME, reason))?;
-        let results = docs.search(&args.query, limit);
-        let summary = match results.as_slice() {
-            [] => format!("No documented {kind:?} parameter matches '{}'", args.query),
-            results => {
-                let names: Vec<&str> = results.iter().map(|doc| doc.name.as_str()).collect();
-                format!("{} match(es): {}", results.len(), names.join(", "))
+        let documentation = docs.describes();
+        let has = |doc: &ParamDoc| on_vehicle.as_ref().map(|names| names.contains(&doc.name));
+        let mut found = docs.search(&args.query, usize::MAX);
+        // Stable, so parameters the vehicle has come first and each group keeps its ranking.
+        found.sort_by_key(|doc| has(doc) == Some(false));
+        let mut names = Vec::new();
+        let mut results = Vec::new();
+        for doc in found.into_iter().take(limit) {
+            let has_it = has(doc);
+            names.push(match has_it {
+                Some(false) => format!("{} (not on this vehicle)", doc.name),
+                _ => doc.name.clone(),
+            });
+            let mut result = to_data(Self::NAME, doc)?;
+            if let Some(has_it) = has_it {
+                result["on_vehicle"] = json!(has_it);
             }
+            results.push(result);
+        }
+        let summary = if names.is_empty() {
+            format!(
+                "No {kind:?} parameter documented for {documentation} matches '{}'",
+                args.query
+            )
+        } else {
+            format!(
+                "{} match(es) in the documentation for {documentation}: {}",
+                names.len(),
+                names.join(", ")
+            )
         };
         Ok(SkillOutput {
             summary,
-            data: json!({ "results": to_data(Self::NAME, &results)? }),
+            data: json!({ "results": results, "documentation": documentation }),
         })
     }
 }
@@ -222,10 +311,8 @@ impl Skill for SetParameter {
             description: "Change one parameter on the vehicle and report the old value and \
                 the value the vehicle then holds. The value is checked against ArduPilot's \
                 documented range or choices and refused when outside them, unless \
-                outside_documented_range is true. Fence, failsafe, arming-check, \
-                avoidance and system-ID parameters (such as FENCE_*, FS_*, *_FS_*, ARMING_*, \
-                AVOID_*) cannot be changed through this server. \
-                `reboot_required` says when the change only takes effect after a reboot.",
+                outside_documented_range is true. `reboot_required` says when the change \
+                only takes effect after a reboot.",
             class: SafetyClass::Configure,
             capability: Capability::ParamWrite,
         }
@@ -245,10 +332,14 @@ impl Skill for SetParameter {
         }
         ctx.safety.check_parameter_write(Self::NAME, &name)?;
 
-        let kind = ctx.backend.state(args.system_id).await?.kind;
+        let state = ctx.backend.state(args.system_id).await?;
         // Documentation that cannot be loaded does not block the change; the
         // vehicle's own handling of the value still applies.
-        let doc = match self.docs.for_kind(kind).await {
+        let doc = match self
+            .docs
+            .for_vehicle(state.kind, state.firmware.as_ref())
+            .await
+        {
             Ok(docs) => docs.get(&name).cloned(),
             Err(_unavailable) => None,
         };
@@ -272,11 +363,7 @@ impl Skill for SetParameter {
             }
         }
 
-        let old = ctx
-            .backend
-            .get_parameter(args.system_id, &name)
-            .await
-            .map_err(hint_parameter_may_not_exist)?;
+        let old = read_parameter(ctx, &self.docs, Self::NAME, args.system_id, &name).await?;
         let new = ctx
             .backend
             .set_parameter(args.system_id, &name, args.value)
@@ -301,10 +388,12 @@ impl Skill for SetParameter {
 
 #[cfg(test)]
 mod tests {
-    use ap_mcp_core::{FakeBackend, SkillError};
+    use ap_mcp_core::{FakeBackend, Safety, SkillError};
     use serde_json::json;
 
-    use crate::skills::common::testing::{fly, read_only};
+    use crate::param_docs::tests::{stable, two_releases};
+    use crate::param_docs::{DocSource, ParamDocs};
+    use crate::skills::common::testing::{call_with, call_with_docs, fly, read_only};
 
     fn vehicle() -> FakeBackend {
         FakeBackend::new()
@@ -343,6 +432,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_results_say_whether_the_vehicle_has_each_parameter() {
+        let b = FakeBackend::new().with_param("BATT_CAPACITY", 3300.0);
+        let out = read_only(&b, "search_parameters", json!({"query": "battery"}))
+            .await
+            .unwrap();
+        let results = out.data["results"].as_array().unwrap();
+        let on_vehicle = |name: &str| {
+            let hit = results.iter().find(|r| r["name"] == name).unwrap();
+            hit["on_vehicle"].clone()
+        };
+        assert_eq!(on_vehicle("BATT_CAPACITY"), true);
+        assert_eq!(on_vehicle("BATT_FS_LOW_ACT"), false);
+        assert!(
+            out.summary
+                .contains("BATT_FS_LOW_ACT (not on this vehicle)"),
+            "{}",
+            out.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn parameters_the_vehicle_has_come_first_in_a_search() {
+        let b = FakeBackend::new().with_param("BATT_FS_LOW_ACT", 0.0);
+        let args = json!({"query": "battery", "limit": 1});
+        let out = read_only(&b, "search_parameters", args).await.unwrap();
+        assert_eq!(out.data["results"][0]["name"], "BATT_FS_LOW_ACT");
+        assert_eq!(out.data["results"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_parameter_is_explained_from_the_vehicle_and_other_releases() {
+        let mut state = FakeBackend::default_state();
+        state.firmware = Some(stable(4, 7, 1));
+        let b = FakeBackend::new()
+            .with_state(state)
+            .with_param("ARMING_SKIPCHK", 0.0)
+            .with_param("ARMING_REQUIRE", 1.0)
+            .with_param("WP_SPD", 5.0);
+        let dir = two_releases("missing");
+        for (tool, args) in [
+            ("get_parameter", json!({"name": "ARMING_CHECK"})),
+            ("set_parameter", json!({"name": "ARMING_CHECK", "value": 0})),
+        ] {
+            let docs = ParamDocs::with_cache_dir(DocSource::Download, Some(dir.clone()));
+            let e = call_with_docs(&b, Safety::default(), docs, tool, args)
+                .await
+                .unwrap_err();
+            let text = e.to_string();
+            assert!(
+                text.contains("ARMING_CHECK is not a parameter of this vehicle"),
+                "{text}"
+            );
+            assert!(text.contains("4.7.1 stable"), "{text}");
+            assert!(text.contains("documented for ArduPilot 4.6.3"), "{text}");
+            assert!(text.contains("ARMING_REQUIRE, ARMING_SKIPCHK"), "{text}");
+            assert!(!text.contains("WP_SPD"), "{text}");
+        }
+        assert!(b.actions().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn the_documentation_can_be_searched_with_no_vehicle() {
         let b = FakeBackend::disconnected("udpin:0.0.0.0:14550");
         let args = json!({"query": "speed", "firmware": "copter"});
@@ -375,6 +526,15 @@ mod tests {
 
         let args = json!({"name": "WP_SPD", "value": 50, "outside_documented_range": true});
         assert!(fly(&b, "set_parameter", args).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_guarding_parameter_is_changed_unless_the_server_protects_them() {
+        let b = vehicle().with_param("DISARM_DELAY", 10.0).real_vehicle();
+        let args = json!({"name": "DISARM_DELAY", "value": 0});
+        let out = call_with(&b, Safety::default(), "set_parameter", args).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(b.actions(), vec!["set_parameter DISARM_DELAY 0"]);
     }
 
     #[tokio::test]
